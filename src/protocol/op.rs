@@ -4,19 +4,11 @@
 //! keeps its final status, result or error until the next operation replaces
 //! it. Pending interactions and a prompt's process are not stored here; the
 //! projection reads them from the bridge state they live in.
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+pub(crate) use branchsync_core::random_id as operation_id;
 use serde_json::{Value, json};
 
 use super::canon::{Attachments, normalize};
 use super::documents::{OperationKind, OperationStatus, ProtocolError};
-
-/// A 128-bit random operation ID in unpadded base64url (protocol §6.5).
-pub(crate) fn operation_id() -> String {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("the system random source is available");
-    URL_SAFE_NO_PAD.encode(bytes)
-}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct OpSlot {

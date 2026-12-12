@@ -4,134 +4,65 @@
 //! window of a text it does not hold whole. Everything is `SHA-256`; node hashes are 32 bytes
 //! and go on the wire as the unpadded base64url of their first 16 bytes (`digest::wire`).
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde_json::{Map, Value};
+#[cfg(test)]
+use serde_json::Map;
+use serde_json::Value;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
 use super::canon::canonical_json;
-pub(crate) use super::digest::Hash;
-
-/// The segment length of a text position, in UTF-8 bytes (§4.6). It is part of every text
-/// hash: changing it changes the protocol.
-pub(crate) const L: usize = 4096;
+#[cfg(test)]
+pub(crate) use branchsync_core::segments;
+pub(crate) use branchsync_core::{Hash, L, TextChain};
 
 /// The chain state before the first segment.
+#[cfg(test)]
 pub(crate) const ZERO: Hash = [0; 32];
 
-/// The segments of `text`: its UTF-8 bytes split greedily from the start into runs of at most
-/// `L` bytes, each ending on a code point boundary. Appending to a text changes only its last
-/// segment and adds new ones; earlier segments never change.
-pub(crate) fn segments(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = text;
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        let mut end = rest.len().min(L);
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (segment, tail) = rest.split_at(end);
-        rest = tail;
-        Some(segment)
-    })
-}
-
-/// `c_i = H(c_{i-1} ‖ s_i)`: the chain state after `segment`.
+#[cfg(test)]
 pub(crate) fn chain_step(before: &Hash, segment: &str) -> Hash {
-    let mut hasher = Sha256::new();
-    hasher.update(before);
-    hasher.update(segment.as_bytes());
-    hasher.finalize().into()
+    branchsync_core::chain(*before, segment)
 }
 
-/// The chain states after each segment of `text`.
 #[cfg(test)]
-pub(crate) fn chain_states(text: &str) -> Vec<Hash> {
-    let mut state = ZERO;
-    segments(text)
-        .map(|segment| {
-            state = chain_step(&state, segment);
-            state
-        })
-        .collect()
+fn chain_states(text: &str) -> Vec<Hash> {
+    let chain = TextChain::new(text);
+    (0..chain.segment_count()).map(|i| chain.before(chain.segment(i).unwrap().1).unwrap()).collect()
 }
 
-/// `h = H("t" ‖ u64be(len) ‖ c_last)` from the chain state after the last segment (`ZERO` for
-/// an empty text) and the text's length in UTF-8 bytes.
-fn finish(length: u64, last: &Hash) -> Hash {
-    let mut hasher = Sha256::new();
-    hasher.update(b"t");
-    hasher.update(length.to_be_bytes());
-    hasher.update(last);
-    hasher.finalize().into()
-}
-
-/// The hash from the chain state after the last segment (tests of a paged text).
 #[cfg(test)]
-pub(crate) fn finish_for_tests(length: u64, last: &Hash) -> Hash {
-    finish(length, last)
+trait Continue: Sized {
+    fn continued(text: &str, prefix: Option<&Self>) -> Self;
 }
 
-/// The hash of a whole text.
 #[cfg(test)]
-pub(crate) fn text_hash(text: &str) -> Hash {
-    finish(text.len() as u64, &chain_states(text).last().copied().unwrap_or(ZERO))
-}
-
-/// A computed chain, retained across proven appends. The final segment may grow, so only
-/// segments before it are reused. No old text or old tree is retained by this cache.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct TextChain {
-    ends: Vec<usize>,
-    states: Vec<Hash>,
-}
-
-impl TextChain {
-    /// `prefix` is valid only when the caller proved the text has only been appended to.
-    pub(crate) fn continued(text: &str, prefix: Option<&Self>) -> Self {
+impl Continue for TextChain {
+    fn continued(text: &str, prefix: Option<&Self>) -> Self {
         let mut chain = prefix.cloned().unwrap_or_default();
-        chain.ends.pop();
-        chain.states.pop();
-        let mut offset = chain.ends.last().copied().unwrap_or(0);
-        let mut state = chain.states.last().copied().unwrap_or(ZERO);
-        for segment in segments(&text[offset..]) {
-            offset += segment.len();
-            state = chain_step(&state, segment);
-            chain.ends.push(offset);
-            chain.states.push(state);
-        }
+        chain.extend(text);
         chain
     }
+}
 
-    pub(crate) fn hash(&self) -> Hash {
-        finish(self.ends.last().copied().unwrap_or(0) as u64, self.states.last().unwrap_or(&ZERO))
-    }
+#[cfg(test)]
+pub(crate) fn finish(length: u64, last: &Hash) -> Hash {
+    branchsync_core::text_hash(length as usize, *last, "")
+}
 
-    /// The segment boundaries before `length` are also those of any appended version.
-    pub(crate) fn window_offset(&self, length: usize, bytes: usize) -> usize {
-        let boundary = self.ends.partition_point(|end| *end <= length.saturating_sub(bytes));
-        boundary.checked_sub(1).map_or(0, |index| self.ends[index])
-    }
+#[cfg(test)]
+pub(crate) use finish as finish_for_tests;
 
-    pub(crate) fn before(&self, offset: usize) -> Hash {
-        if offset == 0 { ZERO } else { self.states[self.ends.binary_search(&offset).expect("a segment boundary")] }
-    }
-
-    pub(crate) fn segment(&self, index: usize) -> Option<(usize, usize, Hash)> {
-        let end = *self.ends.get(index)?;
-        let start = index.checked_sub(1).map_or(0, |previous| self.ends[previous]);
-        Some((start, end, self.before(start)))
-    }
+#[cfg(test)]
+pub(crate) fn text_hash(text: &str) -> Hash {
+    branchsync_core::text_hash(text.len(), ZERO, text)
 }
 
 /// The hash of a text of `length` bytes of which a client holds the tail `text`, starting at a
 /// segment boundary whose chain state is `before`. It equals `text_hash` of the whole text.
 #[cfg(test)]
 pub(crate) fn window_hash(before: &Hash, length: u64, text: &str) -> Hash {
-    let last = segments(text).fold(*before, |state, segment| chain_step(&state, segment));
-    finish(length, &last)
+    branchsync_core::text_hash(length as usize, *before, text)
 }
 
 /// Where a value node keeps its text positions (§4.6).
@@ -210,71 +141,27 @@ pub(crate) fn text_pointers(rule: TextRule, value: &Value) -> Vec<String> {
 /// `"#"` and the unpadded base64url of that text's hash.
 #[cfg(test)]
 pub(crate) fn value_hash(rule: TextRule, value: &Value) -> Hash {
-    value_hash_with(rule, value, |_, text| text_hash(text))
-}
-
-/// Clone only the JSON around text positions; their potentially large strings are replaced
-/// before copying. This is shared by hashes and window snapshots.
-pub(crate) fn map_text(rule: TextRule, value: &Value, mut replace: impl FnMut(&str, &str) -> Value) -> Value {
-    fn copy(value: &Value, path: &str, replacements: &mut std::collections::BTreeMap<String, Value>) -> Value {
-        if let Some(replaced) = replacements.remove(path) {
-            return replaced;
-        }
-        if !replacements.keys().any(|key| key.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))) {
-            return value.clone();
-        }
-        match value {
-            Value::Array(items) => Value::Array(items.iter().enumerate().map(|(index, item)| {
-                copy(item, &format!("{path}/{index}"), replacements)
-            }).collect()),
-            Value::Object(fields) => Value::Object(fields.iter().map(|(key, value)| {
-                let pointer = super::diff::child(path, key);
-                (key.clone(), copy(value, &pointer, replacements))
-            }).collect()),
-            _ => value.clone(),
-        }
-    }
-    let mut replacements = text_pointers(rule, value).into_iter().map(|pointer| {
-        let text = value.pointer(&pointer).and_then(Value::as_str).expect("a text position is a string");
-        let replacement = replace(&pointer, text);
-        (pointer, replacement)
-    }).collect();
-    copy(value, "", &mut replacements)
-}
-
-pub(crate) fn value_hash_with(rule: TextRule, value: &Value, mut hash_text: impl FnMut(&str, &str) -> Hash) -> Hash {
-    let replaced = map_text(rule, value, |pointer, text| {
-        Value::String(format!("#{}", URL_SAFE_NO_PAD.encode(hash_text(pointer, text))))
-    });
+    let replaced = branchsync_core::normalized(value, &text_pointers(rule, value)).expect("text positions");
     let mut hasher = Sha256::new();
     hasher.update(b"v");
     hasher.update(canonical_json(&replaced));
     hasher.finalize().into()
 }
 
-fn by_utf16(a: &str, b: &str) -> std::cmp::Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
-}
-
-fn canon_name(name: &str) -> Vec<u8> {
-    canonical_json(&Value::String(name.to_string()))
-}
-
+#[cfg(test)]
 fn named(hasher: &mut Sha256, children: Vec<(&str, Hash)>) {
     let mut children = children;
-    children.sort_by(|a, b| by_utf16(a.0, b.0));
+    children.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     for (name, hash) in children {
-        hasher.update(canon_name(name));
+        hasher.update(serde_json::to_vec(name).expect("a key serializes"));
         hasher.update(hash);
     }
 }
 
 /// `h = H("o" ‖ canon(own) ‖ ∥ (canon(name) ‖ h(child)))`, children by name ascending in
 /// UTF-16 code units, as JCS orders object keys.
-pub(crate) fn object_hash<'a>(
-    own: &Map<String, Value>,
-    children: impl IntoIterator<Item = (&'a str, Hash)>,
-) -> Hash {
+#[cfg(test)]
+pub(crate) fn object_hash<'a>(own: &Map<String, Value>, children: impl IntoIterator<Item = (&'a str, Hash)>) -> Hash {
     let mut hasher = Sha256::new();
     hasher.update(b"o");
     hasher.update(canonical_json(&Value::Object(own.clone())));
@@ -283,6 +170,7 @@ pub(crate) fn object_hash<'a>(
 }
 
 /// `h = H("m" ‖ ∥ (canon(key) ‖ h(child)))`, keys ascending in UTF-16 code units.
+#[cfg(test)]
 pub(crate) fn map_hash<'a>(children: impl IntoIterator<Item = (&'a str, Hash)>) -> Hash {
     let mut hasher = Sha256::new();
     hasher.update(b"m");
@@ -291,6 +179,7 @@ pub(crate) fn map_hash<'a>(children: impl IntoIterator<Item = (&'a str, Hash)>) 
 }
 
 /// `h = H("l" ‖ u64be(n) ‖ h(child_0) ‖ … ‖ h(child_{n-1}))`.
+#[cfg(test)]
 pub(crate) fn list_hash<'a>(children: impl IntoIterator<Item = &'a Hash>) -> Hash {
     let children: Vec<&Hash> = children.into_iter().collect();
     let mut hasher = Sha256::new();

@@ -233,7 +233,7 @@ pub(crate) struct OpRecord {
 }
 
 /// How many operations a target remembers (design §9.3).
-pub(crate) const OP_LOG: usize = 64;
+pub(crate) const OP_LOG: usize = branchsync_core::K;
 
 /// What is remembered of the operations of one target.
 #[cfg_attr(test, derive(Clone))]

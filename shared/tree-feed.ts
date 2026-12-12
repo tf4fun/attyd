@@ -31,7 +31,7 @@ const FIRST_DELAY_MS = 1000;
 const LAST_DELAY_MS = 30_000;
 
 export class TreeFeedClient {
-  readonly #set = new TreeReplicaSet("/api/v2/stream");
+  readonly #set = new TreeReplicaSet();
   readonly #listeners = new Set<(path: string) => void>();
   readonly #statusListeners = new Set<(status: FeedStatus) => void>();
   readonly #openStream: OpenStream;

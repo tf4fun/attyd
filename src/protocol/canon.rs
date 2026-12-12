@@ -186,149 +186,9 @@ pub(crate) fn resolve(
 }
 
 /// RFC 8785 (JCS) serialization.
+#[cfg(test)]
 pub(crate) fn canonical_json(value: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
-    write_canonical(value, &mut out);
-    out
-}
-
-fn write_canonical(value: &Value, out: &mut Vec<u8>) {
-    match value {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(value) => {
-            out.extend_from_slice(if *value { "true" } else { "false" }.as_bytes())
-        }
-        Value::Number(number) => out.extend_from_slice(canonical_number(number).as_bytes()),
-        Value::String(text) => write_string(text, out),
-        Value::Array(items) => {
-            out.push(b'[');
-            for (index, item) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push(b',');
-                }
-                write_canonical(item, out);
-            }
-            out.push(b']');
-        }
-        Value::Object(map) => {
-            // Keys are ordered by their UTF-16 code units.
-            let mut entries: Vec<_> = map.iter().collect();
-            entries.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
-            out.push(b'{');
-            for (index, (key, value)) in entries.into_iter().enumerate() {
-                if index > 0 {
-                    out.push(b',');
-                }
-                write_string(key, out);
-                out.push(b':');
-                write_canonical(value, out);
-            }
-            out.push(b'}');
-        }
-    }
-}
-
-pub(super) fn write_string(text: &str, out: &mut Vec<u8>) {
-    out.push(b'"');
-    for c in text.chars() {
-        match c {
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\u{8}' => out.extend_from_slice(b"\\b"),
-            '\u{c}' => out.extend_from_slice(b"\\f"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            c if c < ' ' => out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes()),
-            c => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
-        }
-    }
-    out.push(b'"');
-}
-
-/// A number as ECMAScript's `Number.prototype.toString` writes the double.
-pub(super) fn canonical_number(number: &serde_json::Number) -> String {
-    const EXACT: i64 = 1 << 53;
-    if let Some(integer) = number.as_i64()
-        && (-EXACT..=EXACT).contains(&integer)
-    {
-        return integer.to_string();
-    }
-    let value = number.as_f64().expect("JSON numbers are finite");
-    if value == 0.0 {
-        return "0".into();
-    }
-    let sign = if value < 0.0 { "-" } else { "" };
-    let (digits, exponent) = ecmascript_digits(value.abs());
-    let k = digits.len() as i32;
-    let n = exponent + 1;
-    let body = if k <= n && n <= 21 {
-        format!("{digits}{}", "0".repeat((n - k) as usize))
-    } else if 0 < n && n <= 21 {
-        let (whole, fraction) = digits.split_at(n as usize);
-        format!("{whole}.{fraction}")
-    } else if -6 < n && n <= 0 {
-        format!("0.{}{digits}", "0".repeat(-n as usize))
-    } else {
-        let exponent = n - 1;
-        let exponent_sign = if exponent < 0 { '-' } else { '+' };
-        let (first, rest) = digits.split_at(1);
-        let fraction = if rest.is_empty() {
-            String::new()
-        } else {
-            format!(".{rest}")
-        };
-        format!("{first}{fraction}e{exponent_sign}{}", exponent.abs())
-    };
-    format!("{sign}{body}")
-}
-
-/// ECMAScript's digits for a positive double, with the exponent of the first:
-/// the fewest that round-trip and, among those, the closest to the exact value,
-/// an exact tie going to the even digit.
-fn ecmascript_digits(value: f64) -> (String, i32) {
-    // Rust's shortest digits round-trip, but on a tie may not be the closest.
-    let shortest = scientific_digits(&format!("{value:e}"));
-    // The exact expansion; a double has at most 767 significant digits.
-    let (exact, exponent) = scientific_digits(&format!("{value:.800e}"));
-    let closest = round_half_even(&exact, exponent, shortest.0.len());
-    let round_trips = format!("0.{}e{}", closest.0, closest.1 + 1).parse::<f64>() == Ok(value);
-    if round_trips { closest } else { shortest }
-}
-
-/// Splits `d.ddde<exponent>` into its digits and exponent.
-fn scientific_digits(scientific: &str) -> (String, i32) {
-    let (mantissa, exponent) = scientific.split_once('e').expect("exponent form");
-    let digits = mantissa.chars().filter(|c| *c != '.').collect();
-    (digits, exponent.parse().expect("exponent"))
-}
-
-/// Rounds a digit string to `count` digits, half to even.
-fn round_half_even(digits: &str, exponent: i32, count: usize) -> (String, i32) {
-    let (head, tail) = digits.split_at(count.min(digits.len()));
-    let mut head = head.as_bytes().to_vec();
-    let tail = tail.trim_end_matches('0').as_bytes();
-    let round_up = match tail {
-        [] => false,
-        [b'5'] => head.last().is_some_and(|digit| (digit - b'0') % 2 == 1),
-        [first, ..] => *first >= b'5',
-    };
-    let mut exponent = exponent;
-    if round_up {
-        match head.iter().rposition(|digit| *digit != b'9') {
-            Some(index) => {
-                head[index] += 1;
-                head[index + 1..].fill(b'0');
-            }
-            None => {
-                // 99…9 becomes 10…0 with one more integer digit.
-                head.fill(b'0');
-                head[0] = b'1';
-                exponent += 1;
-            }
-        }
-    }
-    (String::from_utf8(head).expect("ASCII digits"), exponent)
+    branchsync_core::jcs(value).into_bytes()
 }
 
 #[cfg(test)]
@@ -472,7 +332,7 @@ mod tests {
     fn a_prompt_attachment_with_meta_has_the_published_timelines_id() {
         let block = with_meta(image());
         let mut attachments = Attachments::default();
-        let Block::Attachment(reference) = normalize(&[block.clone()], &mut attachments).remove(0)
+        let Block::Attachment(reference) = normalize(std::slice::from_ref(&block), &mut attachments).remove(0)
         else {
             panic!("the image is referenced");
         };

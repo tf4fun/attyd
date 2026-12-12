@@ -5,17 +5,17 @@
 // verified and continued from a 32-byte chain state. Node hashes are 32 bytes and go on the
 // wire as `wire(hash)` (the first 16 bytes). SHA-256 and JCS are those of `./digest`.
 
+import { b64, get, L, patch, segments as split, textPositions, un64, utf8 as encoder, type Json, type Shape } from "@branchsync/client";
 import { canonicalJson, sha256, type Hash } from "./digest";
 
 export type { Hash };
 
 /** The segment length of a text position, in UTF-8 bytes. It is part of every text hash. */
-export const SEGMENT_LENGTH = 4096;
+export const SEGMENT_LENGTH = L;
 
 /** The chain state before the first segment. */
 export const ZERO: Hash = new Uint8Array(32);
 
-const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 function concat(parts: readonly Uint8Array[]): Uint8Array {
@@ -38,15 +38,7 @@ function u64be(value: number): Uint8Array {
 
 /** The segments of `text` (greedy, at most `SEGMENT_LENGTH` UTF-8 bytes, on code point boundaries). */
 export function* segments(text: string): Generator<Uint8Array> {
-  const bytes = encoder.encode(text);
-  let start = 0;
-  while (start < bytes.length) {
-    let end = Math.min(start + SEGMENT_LENGTH, bytes.length);
-    // A continuation byte is 10xxxxxx: step back to the start of the code point.
-    while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end -= 1;
-    yield bytes.subarray(start, end);
-    start = end;
-  }
+  yield* split(encoder.encode(text));
 }
 
 /** `c_i = H(c_{i-1} ‖ s_i)`. */
@@ -71,8 +63,7 @@ function finish(length: number, last: Hash): Hash {
 
 /** The hash of a whole text. */
 export function textHash(text: string): Hash {
-  const states = chainStates(text);
-  return finish(encoder.encode(text).length, states.length === 0 ? ZERO : states[states.length - 1]);
+  return windowHash(ZERO, encoder.encode(text).length, text);
 }
 
 /**
@@ -108,67 +99,57 @@ export function isTextWindow(value: unknown): value is TextWindow {
   );
 }
 
-function fromBase64url(text: string): Uint8Array {
-  const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
-  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
-}
-
 /** The hash of the text a text position holds, whole or as a window. */
 function positionHash(held: unknown): Hash {
   if (typeof held === "string") return textHash(held);
   const window = held as TextWindow;
-  const before = fromBase64url(window.before);
-  if (before.length !== 32) throw new Error("the chain state of a window is not 32 bytes");
-  return windowHash(before, window.length, window.text);
+  return windowHash(un64(window.before), window.length, window.text);
 }
 
-function isTextBlock(block: unknown): block is { type: "text"; text: string | TextWindow } {
-  return (
-    typeof block === "object" &&
-    block !== null &&
-    (block as { type?: unknown }).type === "text" &&
-    (typeof (block as { text?: unknown }).text === "string" || isTextWindow((block as { text?: unknown }).text))
-  );
+function isText(value: unknown): boolean {
+  return typeof value === "string" || isTextWindow(value);
 }
 
-/** Replaces `holder[key]` by the placeholder of its chain hash. */
-function base64url(hash: Uint8Array): string {
-  let binary = "";
-  for (const byte of hash) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+function blocks(path: string, items: unknown, tool = false): string[] {
+  if (!Array.isArray(items)) return [];
+  return items.flatMap((item, i) =>
+    (!tool || item?.type === "content") && item?.content?.type === "text" && isText(item.content.text)
+      ? [`${path}/${i}/content/text`] : []);
 }
 
-/** A copy of `value` with each text position of `rule` replaced by `"#" + b64(h(text))`. */
-function withTextHashes(rule: TextRule, value: unknown, hashText = (_pointer: string, held: unknown): Hash => positionHash(held)): unknown {
-  if (rule === "none" || typeof value !== "object" || value === null || Array.isArray(value)) return value;
-  const copy = { ...value } as Record<string, unknown>;
-  const blocks = (holders: unknown, key: string, pointer: string): unknown => {
-    if (!Array.isArray(holders)) return holders;
-    return holders.map((holder, index) => {
-      const block = (holder as Record<string, unknown> | null)?.[key];
-      if (!isTextBlock(block)) return holder;
-      return { ...holder, [key]: { ...block, text: `#${base64url(hashText(`${pointer}/${index}/${key}/text`, block.text))}` } };
-    });
+// Each rule describes a value subtree rooted at "". Resolve the pointers once
+// against the original value, for both whole strings and windowed text.
+function valueShape(rule: TextRule): Shape {
+  return {
+    id: rule,
+    nodes: { "": { kind: "value" } },
+    textPositions(_, value) {
+      if (rule === "none" || !value || typeof value !== "object" || Array.isArray(value)) return [];
+      if (rule === "terminal") return isText(value.output) ? ["/output"] : [];
+      if (rule === "outputView") return isText(value.text) ? ["/text"] : [];
+      switch (value.kind) {
+        case "message": return blocks("/chunks", value.chunks);
+        case "compaction": return blocks("/summary", value.summary);
+        case "tool": return blocks("/call/content", (value.call as { content?: Json } | null)?.content, true);
+        default: return [];
+      }
+    },
   };
-  if (rule === "terminal") {
-    if (typeof copy.output === "string" || isTextWindow(copy.output)) copy.output = `#${base64url(hashText("/output", copy.output))}`;
-  } else if (rule === "outputView") {
-    if (typeof copy.text === "string" || isTextWindow(copy.text)) copy.text = `#${base64url(hashText("/text", copy.text))}`;
-  } else if (copy.kind === "message") {
-    if (Array.isArray(copy.chunks)) copy.chunks = blocks(copy.chunks, "content", "/chunks");
-  } else if (copy.kind === "compaction") {
-    if (Array.isArray(copy.summary)) copy.summary = blocks(copy.summary, "content", "/summary");
-  } else if (copy.kind === "tool") {
-    const call = copy.call as Record<string, unknown> | undefined;
-    if (call !== undefined && call !== null && Array.isArray(call.content)) {
-      copy.call = { ...call, content: call.content.map((item, index) => {
-        if (item?.type !== "content" || !isTextBlock(item.content)) return item;
-        return { ...item, content: { ...item.content,
-          text: `#${base64url(hashText(`/call/content/${index}/content/text`, item.content.text))}` } };
-      }) };
-    }
-  }
-  return copy;
+}
+
+const shapes = {
+  none: valueShape("none"), terminal: valueShape("terminal"),
+  entry: valueShape("entry"), outputView: valueShape("outputView"),
+};
+
+// Synchronous counterpart of mapText: receive() verifies before publishing.
+function withTextHashes(rule: TextRule, value: unknown, hashText = (_pointer: string, held: unknown): Hash => positionHash(held)): unknown {
+  const doc = value as Json;
+  const positions = textPositions(shapes[rule], "", doc);
+  if (!positions.length) return value;
+  return patch(doc, positions.map((path) => ({
+    op: "set", path, value: `#${b64(hashText(path, get(doc, path)))}`,
+  })));
 }
 
 /** `h = H("v" ‖ canon(value'))`. */
@@ -245,12 +226,8 @@ export function inheritTextHashes(rule: TextRule, before: unknown, after: unknow
   const seed = previous?.hash === undefined ? previous?.seed : previous.chains;
   if (seed === undefined) return;
   // A generic JSON string append is not necessarily a protocol text position.
-  const positions = new Set<string>();
-  withTextHashes(rule, before, (pointer, held) => {
-    if (typeof held === "string") positions.add(pointer);
-    return ZERO;
-  });
-  if (!paths.every((path) => positions.has(path))) return;
+  const positions = new Set(textPositions(shapes[rule], "", before as Json));
+  if (!paths.every((path) => positions.has(path) && typeof get(before as Json, path) === "string")) return;
   let byRule = cached.get(after);
   if (byRule === undefined) {
     byRule = new Map();

@@ -31,16 +31,14 @@ fn invalid(message: String) -> ProtocolError {
 /// Whether `path` is a JSON Pointer naming a node below the root: it starts with `/` and
 /// every `~` is `~0` or `~1`.
 pub(crate) fn is_path(path: &str) -> bool {
-    path.starts_with('/')
-        && path.len() > 1
-        && path.match_indices('~').all(|(at, _)| matches!(path.as_bytes().get(at + 1), Some(b'0' | b'1')))
+    path.len() > 1 && branchsync_core::tokens(path).is_some()
 }
 
 /// Whether the tree has a node at `path` (design §4.2): the shape `shared/tree-shape.ts` writes
 /// down. A position inside a value, such as `/sessions/s/controls/modes`, is no node and cannot be
 /// followed: it could never exist, and following it would hold and load its session for nothing.
 pub(crate) fn is_node(path: &str) -> bool {
-    let tokens: Vec<String> = path.strip_prefix('/').map(|rest| rest.split('/').map(unescape).collect()).unwrap_or_default();
+    let Some(tokens) = branchsync_core::tokens(path) else { return false };
     let tokens: Vec<&str> = tokens.iter().map(String::as_str).collect();
     // A collection is itself, or one item of it.
     let collection = |rest: &[&str]| rest.len() <= 1;

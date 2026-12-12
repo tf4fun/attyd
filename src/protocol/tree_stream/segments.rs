@@ -3,10 +3,11 @@
 //! `before` or the text's hash.
 use serde::Serialize;
 
+#[cfg(test)]
 use super::super::hash::{self, TextRule};
 use super::super::tree::Tree;
+#[cfg(test)]
 use super::super::window::state_wire;
-use super::windowed_ops::{locate, pointer};
 
 /// `{ before: c_{i-1}, segment: s_i }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -33,29 +34,13 @@ pub(crate) enum SegmentRead {
 /// Earlier segments never change while a text only grows; a segment changes after `at` if the
 /// text was replaced or edited after it, or if the segment was not complete at `at`.
 pub(crate) fn read_segment(tree: &Tree, path: &str, index: usize, at: u64) -> SegmentRead {
-    if at > tree.rev() {
-        return SegmentRead::Future;
+    use branchsync_core::SegmentError;
+    match tree.core.read_segment(path, index, tree.instance(), at) {
+        Ok(part) => SegmentRead::Segment(Segment { before: part.before, segment: part.segment }),
+        Err(SegmentError::Future) => SegmentRead::Future,
+        Err(SegmentError::NotFound) => SegmentRead::NotFound,
+        Err(SegmentError::Stale) => SegmentRead::Stale,
     }
-    let (node, rest) = locate(tree, path);
-    let Some((value, rule)) = node.as_value() else { return SegmentRead::NotFound };
-    if rule == TextRule::None || rest.is_empty() {
-        return SegmentRead::NotFound;
-    }
-    let position = pointer(&rest);
-    if !hash::text_pointers(rule, value).contains(&position) {
-        return SegmentRead::NotFound;
-    }
-    let text = value.pointer(&position).and_then(serde_json::Value::as_str).expect("a text position");
-    let chain = node.text_chain(&position).expect("a text chain");
-    let Some((start, end, before)) = chain.segment(index) else { return SegmentRead::NotFound };
-    let history = node.text_history();
-    // Only this position's own history counts: another position of the node, or a field beside
-    // the text, changing leaves its segments as they were.
-    let Some(held) = history.positions.get(&position) else { return SegmentRead::Stale };
-    if held.replaced > at || held.segments[index] > at {
-        return SegmentRead::Stale;
-    }
-    SegmentRead::Segment(Segment { before: state_wire(&before), segment: text[start..end].to_string() })
 }
 
 #[cfg(test)]

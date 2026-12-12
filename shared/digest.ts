@@ -6,6 +6,9 @@
 // a browser holds, so integers beyond ±2^53 are outside these hashes (attachment identity does not
 // use them).
 
+import { jcs, type Json } from "@branchsync/client";
+
+export { wireHash as wire } from "@branchsync/client";
 export type Hash = Uint8Array;
 
 const K = new Uint32Array([
@@ -89,37 +92,17 @@ export function sha256(data: Uint8Array): Hash {
   return out;
 }
 
-/** JCS (RFC 8785) of a parsed JSON value; members with `undefined` are absent. */
-export function canonicalJson(value: unknown): string {
-  if (value === null) return "null";
-  switch (typeof value) {
-    case "boolean":
-      return value ? "true" : "false";
-    case "number":
-      if (!Number.isFinite(value)) throw new TypeError("a JSON number must be finite");
-      return JSON.stringify(value);
-    case "string":
-      return JSON.stringify(value);
-    case "object": {
-      if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-      const record = value as Record<string, unknown>;
-      // Keys sort by UTF-16 code units, which is how JavaScript compares strings.
-      const members = Object.keys(record)
-        .filter((key) => record[key] !== undefined)
-        .sort()
-        .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`);
-      return `{${members.join(",")}}`;
-    }
-    default:
-      throw new TypeError(`${typeof value} is not JSON`);
-  }
+/** Optional fields in local documents may be undefined; they are absent on the wire. */
+function json(value: unknown): Json {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (Array.isArray(value)) return value.map(json);
+  if (typeof value !== "object") throw new TypeError(`${typeof value} is not JSON`);
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined).map(([k, v]) => [k, json(v)]));
 }
 
-/** A hash on the wire: the unpadded base64url of its first 16 bytes. */
-export function wire(hash: Hash): string {
-  let binary = "";
-  for (const byte of hash.subarray(0, 16)) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+export function canonicalJson(value: unknown): string {
+  return jcs(json(value));
 }
 
 /** Lowercase hexadecimal, for tests and logs. */

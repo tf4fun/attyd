@@ -320,9 +320,9 @@ dependencies = [
  "async-tungstenite",
  "axum",
  "base64",
+ "branchsync-core",
  "clap",
  "futures",
- "getrandom 0.4.3",
  "hyper",
  "hyper-util",
  "mime_guess",
@@ -476,6 +476,19 @@ dependencies = [
  "futures-io",
  "futures-lite",
  "piper",
+]
+
+[[package]]
+name = "branchsync-core"
+version = "0.1.0"
+source = "git+https://github.com/tf4fun/branchsync.git?rev=7a5e8b4#7a5e8b4bbfb70812ef38ba322ecad5016c651ca1"
+dependencies = [
+ "base64",
+ "getrandom 0.4.3",
+ "ryu-js",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -2498,6 +2511,12 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "ryu-js"
+version = "1.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f232fd0249f55adbe7f15bee58bbbd3d40708000b84e6482066d2ba599e08a9"
 
 [[package]]
 name = "same-file"

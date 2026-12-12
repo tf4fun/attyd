@@ -13,8 +13,9 @@
 // replica is still trusted, and without the path's (`full`) when its content disagrees with the
 // bridge's, so that the bridge sends the whole subtree.
 
+import { child, params, utf8, type Check as ClientCheck } from "@branchsync/client";
 import { wire, type Hash } from "./digest";
-import { PatchError, applyOps } from "./patch";
+import { PatchError, applyOps, tokensOf } from "./patch";
 import type { Op } from "./protocol";
 import { shapeAt } from "./tree-shape";
 import { SEGMENT_LENGTH, cachedValueHash, inheritTextHashes, isTextWindow, listHash, mapHash, objectHash, type TextRule } from "./tree-hash";
@@ -46,11 +47,7 @@ export type Change =
   | { readonly path: string; readonly from: number; readonly ops: readonly Op[] }
   | { readonly path: string; readonly end: TreeEnd };
 
-export interface Check {
-  readonly path: string;
-  readonly at: number;
-  readonly hash: string;
-}
+export interface Check extends Readonly<ClientCheck> {}
 
 export interface TreeEvent {
   readonly instance?: string;
@@ -74,19 +71,7 @@ function freeze<T>(value: T): T {
   return value;
 }
 
-/** A JSON Pointer token for `key`. */
-function escape(key: string): string {
-  return key.replace(/~/g, "~0").replace(/\//g, "~1");
-}
-
-function unescape(token: string): string {
-  return token.replace(/~1/g, "/").replace(/~0/g, "~");
-}
-
-/** The tokens of a path (unescaped). */
-export function tokensOf(path: string): string[] {
-  return path === "" ? [] : path.slice(1).split("/").map(unescape);
-}
+export { tokensOf };
 
 class Mismatch extends Error {
   override name = "Mismatch";
@@ -101,7 +86,7 @@ const containerHashes = new WeakMap<object, Hash>();
 /** The hash of `value`, the subtree at `tokens`, by the shape of the tree. */
 export function hashAt(tokens: readonly string[], value: unknown): Hash {
   const shape = shapeAt(tokens);
-  if (shape === undefined) throw new Mismatch(`no node at /${tokens.map(escape).join("/")}`);
+  if (shape === undefined) throw new Mismatch(`no node at ${tokens.reduce(child, "")}`);
   if (shape.kind === "value") return cachedValueHash(shape.rule, value);
   if (typeof value !== "object" || value === null) throw new Mismatch("a container is not an object or an array");
   const cached = containerHashes.get(value);
@@ -168,12 +153,10 @@ function installNode(held: unknown, node: SNode): unknown {
 // ---------------------------------------------------------------------------
 // Windows (docs/protocol.md §5.4)
 
-const encoder = new TextEncoder();
-
 /** Whether `value` holds a window of `window` that carries `window + L` bytes of text or more. */
 function windowExceeded(value: unknown, window: number | undefined): boolean {
   if (window === undefined || typeof value !== "object" || value === null) return false;
-  if (isTextWindow(value)) return encoder.encode(value.text).length >= window + SEGMENT_LENGTH;
+  if (isTextWindow(value)) return utf8.encode(value.text).length >= window + SEGMENT_LENGTH;
   return Object.values(value).some((member) => windowExceeded(member, window));
 }
 
@@ -275,7 +258,7 @@ function inheritAppendedHashes(root: readonly string[], before: unknown, after: 
           changed = { rule: shape.rule, before: old, paths: [] };
           values.set(current, changed);
         }
-        changed.paths.push(relative.slice(depth).map((token) => `/${escape(token)}`).join(""));
+        changed.paths.push(relative.slice(depth).reduce(child, ""));
         break;
       }
       const key = relative[depth];
@@ -347,28 +330,25 @@ export class TreeReplicaSet {
 
   /** Opens a new stream for `follow`; returns its ID and URL, built from the versions held now. */
   open(follow: readonly Follow[]): { readonly stream: number; readonly url: string } {
-    const params = new URLSearchParams();
+    const have: Record<string, number> = {};
+    const windows: Record<string, number> = {};
     for (const { path, window } of follow) {
       // What was installed under another window (or none) is not what is asked for now.
       if (this.#windows.has(path) && this.#windows.get(path) !== window) this.#replicas.delete(path);
       this.#windows.set(path, window);
+      if (window !== undefined) windows[path] = window;
+      const held = this.#replicas.get(path);
+      if (this.#instance !== undefined && held) have[path] = held.version;
     }
-    const held = follow.filter(({ path }) => this.#replicas.has(path));
-    if (this.#instance !== undefined && held.length > 0) params.append("instance", this.#instance);
-    for (const { path } of follow) params.append("follow", path);
-    if (this.#instance !== undefined) {
-      for (const { path } of held) params.append("have", `${path}:${this.#replicas.get(path)!.version}`);
-    }
-    for (const { path, window } of follow) {
-      if (window !== undefined) params.append("window", `${path}:${window}`);
-    }
+    const paths = follow.map(({ path }) => path);
+    const query = params({ follow: paths, window: windows, have, instance: Object.keys(have).length ? this.#instance : undefined });
     for (const { path, cwd } of follow) {
       const session = sessionOf(path);
-      if (cwd !== undefined && session !== undefined) params.append("cwd", `${encodeURIComponent(session)}:${cwd}`);
+      if (cwd !== undefined && session !== undefined) query.append("cwd", `${encodeURIComponent(session)}:${cwd}`);
     }
     this.#stream += 1;
     this.#current = this.#stream;
-    const following = new Set(follow.map(({ path }) => path));
+    const following = new Set(paths);
     const left = [...this.#replicas.keys()].filter((path) => !following.has(path) && !this.#unfollowed.includes(path));
     this.#unfollowed = [...this.#unfollowed.filter((path) => !following.has(path)), ...left];
     while (this.#unfollowed.length > KEPT_UNFOLLOWED) {
@@ -379,7 +359,7 @@ export class TreeReplicaSet {
     }
     this.#following = following;
     for (const path of following) this.#ends.delete(path);
-    return { stream: this.#stream, url: `${this.#base}?${params}` };
+    return { stream: this.#stream, url: `${this.#base}?${query}` };
   }
 
   /**

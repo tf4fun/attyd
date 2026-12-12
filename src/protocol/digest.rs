@@ -14,8 +14,7 @@
 //!
 //! `canon` is JCS (RFC 8785) as `canon::canonical_json` writes it. The wire form
 //! is the unpadded base64url encoding of the first 16 bytes.
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+pub(crate) use branchsync_core::short as wire;
 #[cfg(test)]
 use serde_json::Value;
 #[cfg(test)]
@@ -24,8 +23,8 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use super::canon::canonical_json;
 
-/// A SHA-256 hash.
-pub(crate) type Hash = [u8; 32];
+#[cfg(test)]
+use branchsync_core::Hash;
 
 /// `e_i`: the hash of one entry as it is published.
 #[cfg(test)]
@@ -66,11 +65,6 @@ pub(crate) fn session_digest(head: &Value, entries: Option<&[Hash]>) -> String {
 pub(crate) fn scope_digest(document: &Value) -> String {
     let digest: Hash = Sha256::digest(canonical_json(document)).into();
     wire(&digest)
-}
-
-/// A hash on the wire: the unpadded base64url of its first 16 bytes.
-pub(crate) fn wire(hash: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(&hash[..16])
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 //! JSON Pointer ops (protocol §5.3): the generic diff the bridge uses for
 //! small values, and the patcher every replica applies.
-use serde_json::{Map, Value};
+pub(crate) use branchsync_core::child;
+use branchsync_core::{Op as Patch, Tail};
+use serde_json::Value;
 
 use super::{AppendTail, Op};
 
@@ -13,24 +15,9 @@ pub(crate) enum Text {
     Tail,
 }
 
-/// Appends `token` to a JSON Pointer.
-pub(crate) fn child(parent: &str, token: &str) -> String {
-    let mut path = String::with_capacity(parent.len() + token.len() + 1);
-    path.push_str(parent);
-    path.push('/');
-    for character in token.chars() {
-        match character {
-            '~' => path.push_str("~0"),
-            '/' => path.push_str("~1"),
-            character => path.push(character),
-        }
-    }
-    path
-}
-
-/// Emits the ops that turn `old` into `new` at `path`. Objects diff per key,
-/// arrays per index plus an appended tail, and strings by growth; everything
-/// else is a `set` of the smallest enclosing value.
+/// BranchSync walks the JSON and emits relative paths. Adapt only the v2
+/// policies: empty values grow by set, shrinking arrays are replaced, and
+/// only terminal tails trim (in UTF-16 units, never byte counts).
 pub(crate) fn diff(
     path: &str,
     old: &Value,
@@ -38,85 +25,77 @@ pub(crate) fn diff(
     text: &impl Fn(&str) -> Text,
     ops: &mut Vec<Op>,
 ) {
-    if old == new {
-        return;
-    }
-    match (old, new) {
-        (Value::Object(old), Value::Object(new)) => diff_object(path, old, new, text, ops),
-        (Value::Array(old), Value::Array(new)) if new.len() >= old.len() && !old.is_empty() => {
-            for (index, (old, new)) in old.iter().zip(new).enumerate() {
-                diff(&child(path, &index.to_string()), old, new, text, ops);
-            }
-            if new.len() > old.len() {
-                ops.push(Op::Append {
-                    path: path.to_string(),
-                    tail: AppendTail::Values {
-                        values: new[old.len()..].to_vec(),
+    for patch in branchsync_core::diff(old, new) {
+        let op = match patch {
+            Patch::Remove { path: p } => Op::Remove {
+                path: format!("{path}{p}"),
+            },
+            Patch::Append { path: p, tail } => {
+                let path = format!("{path}{p}");
+                match (old.pointer(&p), tail) {
+                    (Some(Value::String(s)), Tail::Text(text)) if s.is_empty() => Op::Set {
+                        path,
+                        value: Value::String(text),
                     },
-                });
+                    (Some(Value::Array(a)), Tail::Values(values)) if a.is_empty() => Op::Set {
+                        path,
+                        value: Value::Array(values),
+                    },
+                    (_, Tail::Text(text)) => Op::Append {
+                        path,
+                        tail: AppendTail::Text { text },
+                    },
+                    (_, Tail::Values(values)) => Op::Append {
+                        path,
+                        tail: AppendTail::Values { values },
+                    },
+                }
             }
+            Patch::Set { path: p, value } => Op::Set {
+                path: format!("{path}{p}"),
+                value,
+            },
+            Patch::Trim { path: p, .. } => Op::Set {
+                value: new.pointer(&p).expect("trim target").clone(),
+                path: format!("{path}{p}"),
+            },
+        };
+        if let Op::Set {
+            path: full,
+            value: Value::String(after),
+        } = &op
+            && text(full) == Text::Tail
+            && let Some(before) = old.pointer(&full[path.len()..]).and_then(Value::as_str)
+            && diff_tail(full, before, after, ops)
+        {
+            continue;
         }
-        (Value::String(old), Value::String(new)) => diff_text(path, old, new, text(path), ops),
-        _ => ops.push(Op::Set {
-            path: path.to_string(),
-            value: new.clone(),
-        }),
+        ops.push(op);
     }
 }
 
-fn diff_object(
-    path: &str,
-    old: &Map<String, Value>,
-    new: &Map<String, Value>,
-    text: &impl Fn(&str) -> Text,
-    ops: &mut Vec<Op>,
-) {
-    for key in old.keys().filter(|key| !new.contains_key(*key)) {
-        ops.push(Op::Remove {
-            path: child(path, key),
-        });
+/// Keep the original set if no terminal output survived.
+fn diff_tail(path: &str, old: &str, new: &str, ops: &mut Vec<Op>) -> bool {
+    let start = tail_overlap(old, new);
+    if start == old.len() {
+        return false;
     }
-    for (key, value) in new {
-        match old.get(key) {
-            Some(previous) => diff(&child(path, key), previous, value, text, ops),
-            None => ops.push(Op::Set {
-                path: child(path, key),
-                value: value.clone(),
-            }),
-        }
-    }
-}
-
-fn diff_text(path: &str, old: &str, new: &str, mode: Text, ops: &mut Vec<Op>) {
-    let kept = match mode {
-        Text::Grow => (!old.is_empty() && new.starts_with(old)).then_some(0),
-        Text::Tail => {
-            let start = tail_overlap(old, new);
-            (start < old.len()).then_some(start)
-        }
-    };
-    let Some(start) = kept else {
-        ops.push(Op::Set {
-            path: path.to_string(),
-            value: Value::String(new.to_string()),
-        });
-        return;
-    };
     if start > 0 {
         ops.push(Op::Trim {
-            path: path.to_string(),
-            count: utf16_len(&old[..start]),
+            path: path.into(),
+            count: old[..start].encode_utf16().count(),
         });
     }
     let appended = &new[old.len() - start..];
     if !appended.is_empty() {
         ops.push(Op::Append {
-            path: path.to_string(),
+            path: path.into(),
             tail: AppendTail::Text {
-                text: appended.to_string(),
+                text: appended.into(),
             },
         });
     }
+    true
 }
 
 /// The smallest byte offset `start` at a character boundary such that
@@ -149,153 +128,38 @@ fn tail_overlap(old: &str, new: &str) -> usize {
     old.len() - matched
 }
 
-fn utf16_len(text: &str) -> usize {
-    text.chars().map(char::len_utf16).sum()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Convert a v2 trim to a byte boundary before applying the atomic patch.
 #[cfg(test)]
-pub(crate) struct ApplyError {
-    pub path: String,
-    pub reason: &'static str,
-}
-
-/// Applies one op. A violation is a protocol error; the replica resets the
-/// scope (protocol §5.3).
-#[cfg(test)]
-pub(crate) fn apply(document: &mut Value, op: &Op) -> Result<(), ApplyError> {
-    let path = match op {
-        Op::Set { path, .. }
-        | Op::Remove { path }
-        | Op::Append { path, .. }
-        | Op::Trim { path, .. } => path,
-    };
-    let error = |reason| ApplyError {
-        path: path.clone(),
-        reason,
-    };
-    let tokens = parse(path).ok_or_else(|| error("invalid pointer"))?;
-    if let Op::Set { value, .. } = op {
-        let Some((leaf, parent)) = tokens.split_last() else {
-            *document = value.clone();
-            return Ok(());
-        };
-        return match walk(document, parent).ok_or_else(|| error("missing parent"))? {
-            Value::Object(fields) => {
-                fields.insert(leaf.clone(), value.clone());
-                Ok(())
-            }
-            Value::Array(values) => {
-                let slot = index(leaf)
-                    .and_then(|index| values.get_mut(index))
-                    .ok_or_else(|| error("array index out of range"))?;
-                *slot = value.clone();
-                Ok(())
-            }
-            _ => Err(error("parent is not a container")),
-        };
-    }
-    if let Op::Remove { .. } = op {
-        let (leaf, parent) = tokens
-            .split_last()
-            .ok_or_else(|| error("cannot remove root"))?;
-        return match walk(document, parent).ok_or_else(|| error("missing parent"))? {
-            Value::Object(fields) => fields
-                .remove(leaf)
-                .map(drop)
-                .ok_or_else(|| error("missing key")),
-            Value::Array(values) => match index(leaf) {
-                Some(index) if index < values.len() => {
-                    values.remove(index);
-                    Ok(())
+pub(crate) fn apply(document: &mut Value, op: &Op) -> Result<(), branchsync_core::InvalidPatch> {
+    let patch = match op.clone() {
+        Op::Set { path, value } => Patch::Set { path, value },
+        Op::Remove { path } => Patch::Remove { path },
+        Op::Append { path, tail } => Patch::Append {
+            path,
+            tail: match tail {
+                AppendTail::Text { text } => Tail::Text(text),
+                AppendTail::Values { values } => Tail::Values(values),
+            },
+        },
+        Op::Trim { path, count } => {
+            let count = match document.pointer(&path).and_then(Value::as_str) {
+                Some(text) => {
+                    let mut units = 0;
+                    text.char_indices()
+                        .find_map(|(byte, ch)| {
+                            let at = units;
+                            units += ch.len_utf16();
+                            (at == count).then_some(byte)
+                        })
+                        .or_else(|| (units == count).then_some(text.len()))
+                        .ok_or(branchsync_core::InvalidPatch)?
                 }
-                _ => Err(error("array index out of range")),
-            },
-            _ => Err(error("parent is not a container")),
-        };
-    }
-    let target = walk(document, &tokens).ok_or_else(|| error("missing target"))?;
-    match (op, target) {
-        (
-            Op::Append {
-                tail: AppendTail::Values { values },
-                ..
-            },
-            Value::Array(target),
-        ) => target.extend(values.iter().cloned()),
-        (
-            Op::Append {
-                tail: AppendTail::Text { text },
-                ..
-            },
-            Value::String(target),
-        ) => target.push_str(text),
-        (Op::Trim { count, .. }, Value::Array(target)) if *count <= target.len() => {
-            target.drain(..count);
+                None => count,
+            };
+            Patch::Trim { path, count }
         }
-        (Op::Trim { count, .. }, Value::String(target)) => {
-            let mut units = 0;
-            let start = target
-                .char_indices()
-                .map(|(offset, character)| {
-                    let start = (units, offset);
-                    units += character.len_utf16();
-                    start
-                })
-                .chain(std::iter::once((utf16_len(target), target.len())))
-                .find(|(units, _)| units >= count)
-                .filter(|(units, _)| units == count)
-                .map(|(_, offset)| offset)
-                .ok_or_else(|| error("trim splits a character or exceeds the text"))?;
-            target.drain(..start);
-        }
-        _ => return Err(error("target type does not match the op")),
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn parse(path: &str) -> Option<Vec<String>> {
-    if path.is_empty() {
-        return Some(Vec::new());
-    }
-    path.strip_prefix('/')?
-        .split('/')
-        .map(|token| {
-            let mut decoded = String::with_capacity(token.len());
-            let mut characters = token.chars();
-            while let Some(character) = characters.next() {
-                match character {
-                    '~' => match characters.next()? {
-                        '0' => decoded.push('~'),
-                        '1' => decoded.push('/'),
-                        _ => return None,
-                    },
-                    character => decoded.push(character),
-                }
-            }
-            Some(decoded)
-        })
-        .collect()
-}
-
-#[cfg(test)]
-fn index(token: &str) -> Option<usize> {
-    (token == "0" || !token.starts_with('0'))
-        .then(|| token.parse().ok())
-        .flatten()
-}
-
-#[cfg(test)]
-fn walk<'a>(mut value: &'a mut Value, tokens: &[String]) -> Option<&'a mut Value> {
-    for token in tokens {
-        value = match value {
-            Value::Object(fields) => fields.get_mut(token)?,
-            Value::Array(values) => values.get_mut(index(token)?)?,
-            _ => return None,
-        };
-    }
-    Some(value)
+    };
+    branchsync_core::apply(document, &[patch])
 }
 
 #[cfg(test)]
@@ -365,6 +229,20 @@ mod tests {
             json!([
                 { "op": "append", "path": "/text", "text": ", world" },
                 { "op": "set", "path": "/title", "value": "b" },
+            ])
+        );
+    }
+
+    #[test]
+    fn suffixes_and_empty_growth_keep_the_v2_set_shape() {
+        let old = json!({"tags": ["a", "b"], "title": "😀ok", "empty": ""});
+        let new = json!({"tags": ["b"], "title": "ok", "empty": "first"});
+        assert_eq!(
+            serde_json::to_value(ops(&old, &new, grow)).unwrap(),
+            json!([
+                {"op": "set", "path": "/tags", "value": ["b"]},
+                {"op": "set", "path": "/title", "value": "ok"},
+                {"op": "set", "path": "/empty", "value": "first"},
             ])
         );
     }

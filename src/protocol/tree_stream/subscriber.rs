@@ -78,12 +78,6 @@ fn rebased(op: &Op, prefix: usize) -> Op {
     op
 }
 
-fn op_path(op: &Op) -> &str {
-    match op {
-        Op::Set { path, .. } | Op::Remove { path } | Op::Append { path, .. } | Op::Trim { path, .. } => path,
-    }
-}
-
 impl Subscriber {
     /// One final read after shutdown: deliver the existing cut without holding a session,
     /// requesting a load, or tracking subsequent publication.
@@ -149,7 +143,8 @@ impl Subscriber {
             .flatten()
             .any(|change| matches!(change, Change::Ops { .. }));
         let counted = if has_ops {
-            serde_json::to_string(&event).expect("an event serializes").len()
+            // Count the v2 envelope without allocating an encoded copy.
+            branchsync_core::wire::bounded(&event, 0, false).unwrap_err()
         } else {
             0
         };
@@ -219,14 +214,14 @@ impl Subscriber {
             let direct: Vec<&Op> = committed
                 .ops
                 .iter()
-                .filter(|op| op_path(op) == path || below(op_path(op), path))
+                .filter(|op| op.path() == path || below(op.path(), path))
                 .collect();
-            let above = |op: &&Op| below(path, op_path(op));
+            let above = |op: &&Op| below(path, op.path());
             // An op above the path that sets or removes replaced a subtree that holds it; one
             // that only appends to a list above it changed nothing in it, unless the path is
             // new. A path removed itself has no ops to send.
             let replaced = committed.ops.iter().filter(above).any(|op| !matches!(op, Op::Append { .. } | Op::Trim { .. }))
-                || direct.iter().any(|op| matches!(op, Op::Remove { .. }) && op_path(op) == path);
+                || direct.iter().any(|op| matches!(op, Op::Remove { .. }) && op.path() == path);
             let appeared = !state.present && committed.ops.iter().any(|op| above(&op));
             if direct.is_empty() && !replaced && !appeared {
                 continue;
@@ -260,7 +255,7 @@ impl Subscriber {
             }
             let from = state.queued.expect("a present path has a version");
             state.queued = Some(committed.rev);
-            self.pacer.changed(path, now);
+            self.pacer.changed(path, now.into_std());
             let ops: Vec<Op> = match state.window {
                 Some(bytes) => {
                     let mut replaced = std::collections::BTreeSet::new();
@@ -290,7 +285,7 @@ impl Subscriber {
     pub(crate) fn checkpoints(&mut self, tree: &Tree, now: Instant) -> bool {
         let check: Vec<Check> = self
             .pacer
-            .due(now)
+            .due(now.into_std())
             .into_iter()
             .filter_map(|path| {
                 let node = tree.get(&path)?;
@@ -310,7 +305,7 @@ impl Subscriber {
 
     /// When the next checkpoint is due, if a path waits for one.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.pacer.deadline()
+        self.pacer.deadline().map(Instant::from_std)
     }
 
     /// A load of `session_id` failed, or the session is over, before it was published: its

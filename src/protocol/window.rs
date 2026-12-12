@@ -36,54 +36,37 @@ pub(crate) fn state_wire(state: &Hash) -> String {
 /// run of whole trailing segments of at least `N` bytes, or 0 when the text is shorter.
 #[cfg(test)]
 pub(crate) fn window_offset(text: &str, bytes: usize) -> usize {
-    let lengths: Vec<usize> = hash::segments(text).map(str::len).collect();
-    let mut held = 0;
-    for length in lengths.iter().rev() {
-        if held >= bytes {
-            break;
-        }
-        held += length;
-    }
-    if held >= bytes { text.len() - held } else { 0 }
+    branchsync_core::Window::new(text, bytes).offset
 }
 
 /// The chain state before the segment of `text` that starts at `offset` (a segment boundary).
 #[cfg(test)]
 pub(crate) fn state_before(text: &str, offset: usize) -> Hash {
-    hash::segments(&text[..offset]).fold(ZERO, |state, segment| hash::chain_step(&state, segment))
+    hash::segments(&text[..offset]).fold(ZERO, branchsync_core::chain)
 }
 
-/// The window of `text` for `bytes = N`.
+impl From<branchsync_core::Window> for TextWindow {
+    fn from(held: branchsync_core::Window) -> Self {
+        Self { length: held.length as u64, offset: held.offset as u64, before: held.before, text: held.text }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn window(text: &str, bytes: usize) -> TextWindow {
-    let offset = window_offset(text, bytes);
-    TextWindow {
-        length: text.len() as u64,
-        offset: offset as u64,
-        before: state_wire(&state_before(text, offset)),
-        text: text[offset..].to_string(),
-    }
+    branchsync_core::Window::new(text, bytes).into()
 }
 
 /// A window whose prefix chain was already computed by the published node.
 pub(crate) fn window_cached(text: &str, bytes: usize, chain: &hash::TextChain) -> TextWindow {
-    let offset = chain.window_offset(text.len(), bytes);
-    TextWindow {
-        length: text.len() as u64,
-        offset: offset as u64,
-        before: state_wire(&chain.before(offset)),
-        text: text[offset..].to_string(),
-    }
+    chain.window(text, bytes).into()
 }
 
-/// `value` with each text position of `rule` replaced by its window.
 #[cfg(test)]
 pub(crate) fn window_value(rule: TextRule, value: &Value, bytes: usize) -> Value {
     let mut out = value.clone();
     for pointer in hash::text_pointers(rule, value) {
-        let text = out.pointer_mut(&pointer).expect("a text position exists");
-        let held = window(text.as_str().expect("a text position is a string"), bytes);
-        *text = serde_json::to_value(held).expect("a window serializes");
+        let slot = out.pointer_mut(&pointer).unwrap();
+        *slot = serde_json::to_value(window(slot.as_str().unwrap(), bytes)).expect("a window serializes");
     }
     out
 }
@@ -94,14 +77,11 @@ pub(crate) fn window_value(rule: TextRule, value: &Value, bytes: usize) -> Value
 #[cfg(test)]
 pub(crate) fn windowed_value_hash(rule: TextRule, windowed: &Value) -> Option<Hash> {
     use sha2::{Digest, Sha256};
-    let mut replaced = windowed.clone();
-    for pointer in hash::text_pointers(rule, windowed) {
-        let held = replaced.pointer_mut(&pointer)?;
-        let before = URL_SAFE_NO_PAD.decode(held["before"].as_str()?).ok()?;
-        let before: Hash = before.try_into().ok()?;
-        let hash = hash::window_hash(&before, held["length"].as_u64()?, held["text"].as_str()?);
-        *held = Value::String(format!("#{}", URL_SAFE_NO_PAD.encode(hash)));
+    let positions = hash::text_pointers(rule, windowed);
+    if positions.iter().any(|p| windowed.pointer(p).is_some_and(Value::is_string)) {
+        return None;
     }
+    let replaced = branchsync_core::normalized(windowed, &positions)?;
     let mut hasher = Sha256::new();
     hasher.update(b"v");
     hasher.update(super::canon::canonical_json(&replaced));
