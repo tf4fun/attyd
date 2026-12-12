@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::canon::{AttachmentKind, AttachmentRef, AttachmentTag};
-use super::timeline::Entry;
+use super::timeline::{Entry, ToolItem};
 
 /// The blocks the published entries reference, by attachment ID, as the bridge
 /// retains them (protocol §8). Built while entries are published; a block is
@@ -39,11 +39,11 @@ impl AttachmentIndex {
         self.0.len()
     }
 
-    fn reference(&mut self, id: &str, block: Value) {
+    fn reference(&mut self, id: &str, block: &Arc<Value>) {
         self.0
             .entry(id.to_string())
             .or_insert_with(|| Held {
-                block: Arc::new(block),
+                block: Arc::clone(block),
                 references: 0,
             })
             .references += 1;
@@ -71,33 +71,35 @@ pub(crate) fn exact_form(value: &Value) -> Vec<u8> {
     out
 }
 
-fn write_exact(value: &Value, out: &mut Vec<u8>) {
+fn write_exact(value: &Value, out: &mut impl std::io::Write) {
     match value {
-        Value::Number(n) if n.is_f64() => out.extend_from_slice(branchsync_core::jcs(value).as_bytes()),
+        Value::Number(n) if n.is_f64() => out
+            .write_all(branchsync_core::jcs(value).as_bytes())
+            .unwrap(),
         Value::Array(items) => {
-            out.push(b'[');
+            out.write_all(&[b'[']).unwrap();
             for (index, item) in items.iter().enumerate() {
                 if index > 0 {
-                    out.push(b',');
+                    out.write_all(&[b',']).unwrap();
                 }
                 write_exact(item, out);
             }
-            out.push(b']');
+            out.write_all(&[b']']).unwrap();
         }
         Value::Object(map) => {
             // Keys are ordered by their UTF-16 code units.
             let mut members: Vec<_> = map.iter().collect();
             members.sort_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
-            out.push(b'{');
+            out.write_all(&[b'{']).unwrap();
             for (index, (key, value)) in members.into_iter().enumerate() {
                 if index > 0 {
-                    out.push(b',');
+                    out.write_all(&[b',']).unwrap();
                 }
                 serde_json::to_writer(&mut *out, key).expect("a string serializes");
-                out.push(b':');
+                out.write_all(&[b':']).unwrap();
                 write_exact(value, out);
             }
-            out.push(b'}');
+            out.write_all(&[b'}']).unwrap();
         }
         // serde_json writes integers exactly, including u64 values outside the JCS safe range.
         scalar => serde_json::to_writer(out, scalar).expect("a JSON scalar serializes"),
@@ -106,7 +108,22 @@ fn write_exact(value: &Value, out: &mut Vec<u8>) {
 
 /// An attachment's ID: the lowercase hex SHA-256 of the block's exact form.
 pub(crate) fn attachment_id(block: &Value) -> String {
-    Sha256::digest(exact_form(block))
+    // Stream the canonical representation into the digest. In particular, no
+    // allocation here should be proportional to a base64 string's length.
+    struct Sink(Sha256);
+    impl std::io::Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Sink(Sha256::new());
+    write_exact(block, &mut sink);
+    sink.0
+        .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -135,31 +152,28 @@ fn byte_block(block: &Value) -> Option<(AttachmentKind, Option<String>, Option<S
 /// is kept in `index`.
 #[cfg(test)]
 pub(crate) fn publish_block(block: &Value, index: &mut AttachmentIndex) -> Value {
-    publish_owned(block.clone(), index, &mut Vec::new())
+    reference(&Arc::new(block.clone()), index, &mut Vec::new()).unwrap_or_else(|| block.clone())
 }
 
-/// `publish_block` of a block it may keep, adding the ID it references to `ids`.
-fn publish_owned(block: Value, index: &mut AttachmentIndex, ids: &mut Vec<String>) -> Value {
-    let Some((kind, mime_type, uri)) = byte_block(&block) else {
-        return block;
-    };
-    let id = attachment_id(&block);
+fn reference(
+    block: &Arc<Value>,
+    index: &mut AttachmentIndex,
+    ids: &mut Vec<String>,
+) -> Option<Value> {
+    let (kind, mime_type, uri) = byte_block(block)?;
+    let id = attachment_id(block);
     index.reference(&id, block);
     ids.push(id.clone());
-    serde_json::to_value(AttachmentRef {
-        r#type: AttachmentTag::Attachment,
-        id,
-        block: kind,
-        mime_type,
-        uri,
-    })
-    .expect("a reference serializes")
-}
-
-fn publish_member(parent: &mut Value, key: &str, index: &mut AttachmentIndex, ids: &mut Vec<String>) {
-    if let Some(block) = parent.get_mut(key).map(Value::take) {
-        parent[key] = publish_owned(block, index, ids);
-    }
+    Some(
+        serde_json::to_value(AttachmentRef {
+            r#type: AttachmentTag::Attachment,
+            id,
+            block: kind,
+            mime_type,
+            uri,
+        })
+        .expect("a reference serializes"),
+    )
 }
 
 /// An entry as it is published: its content blocks as `publish_block` writes them.
@@ -172,32 +186,42 @@ pub(crate) fn publish_entry(entry: &Entry, index: &mut AttachmentIndex) -> Value
 /// reference: what `AttachmentIndex::release` is given when the entry is replaced.
 pub(crate) fn publish_entry_referencing(entry: &Entry, index: &mut AttachmentIndex) -> (Value, Vec<String>) {
     let mut ids = Vec::new();
-    let mut value = serde_json::to_value(entry).expect("entries serialize");
-    match entry {
-        Entry::Message(_) => {
-            for chunk in value["chunks"].as_array_mut().into_iter().flatten() {
-                publish_member(chunk, "content", index, &mut ids);
-            }
+    // Clone only the envelope and Arc handles, then substitute before serde
+    // sees the payload. Inline values pass through the ordinary entry codec.
+    let mut projected;
+    let mut replace = |block: &mut Arc<Value>| {
+        if let Some(value) = reference(block, index, &mut ids) {
+            *block = Arc::new(value);
         }
-        Entry::Compaction(_) => {
-            for chunk in value["summary"].as_array_mut().into_iter().flatten() {
-                publish_member(chunk, "content", index, &mut ids);
-            }
-        }
-        Entry::Tool(_) => {
-            let content = value
-                .get_mut("call")
-                .and_then(|call| call.get_mut("content"))
-                .and_then(Value::as_array_mut);
-            for item in content.into_iter().flatten() {
-                if item["type"] == "content" {
-                    publish_member(item, "content", index, &mut ids);
+    };
+    let entry = match entry {
+        Entry::Plan(_) => entry,
+        _ => {
+            projected = entry.clone();
+            match &mut projected {
+                Entry::Message(message) => {
+                    for chunk in &mut message.chunks {
+                        replace(&mut chunk.content);
+                    }
                 }
+                Entry::Compaction(compaction) => {
+                    for chunk in &mut compaction.summary {
+                        replace(&mut chunk.content);
+                    }
+                }
+                Entry::Tool(tool) => {
+                    for item in tool.call.content.iter_mut().flatten() {
+                        if let ToolItem::Block { content, .. } = item {
+                            replace(content);
+                        }
+                    }
+                }
+                Entry::Plan(_) => unreachable!(),
             }
+            &projected
         }
-        Entry::Plan(_) => {}
-    }
-    (value, ids)
+    };
+    (serde_json::to_value(entry).expect("entries serialize"), ids)
 }
 
 #[cfg(test)]

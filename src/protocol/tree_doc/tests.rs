@@ -360,26 +360,60 @@ fn streamed_text_changes_only_the_entry_that_grew() {
 }
 
 #[test]
+fn streamed_history_matches_a_fresh_projection_across_tail_and_earlier_edits() {
+    let mut registry = registry();
+    let mut projector = Projector::default();
+    let mut tree = Tree::new("i");
+    for i in 0..12 {
+        chunk(&mut registry, &format!("a{i}"), "body");
+    }
+    registry
+        .append_session_update(
+            "s",
+            json!({"sessionUpdate":"tool_call","toolCallId":"t","title":"old"}),
+        )
+        .unwrap();
+    chunk(&mut registry, "tail", "first");
+    project_at(&mut projector, &mut tree, &registry).unwrap();
+    let retained = tree.clone();
+    let original = at(&tree, "/sessions/s");
+    for update in [
+        agent_message(" second", "tail"),
+        agent_message(" third", "tail"),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"t","title":"new"}),
+        agent_message(" fourth", "tail"),
+        user("next turn", Some("q")),
+        agent_message("new output", "new"),
+    ] {
+        registry.append_session_update("s", update).unwrap();
+        project_at(&mut projector, &mut tree, &registry).unwrap();
+        let fresh = tree_of(&registry);
+        assert_eq!(at(&tree, "/sessions/s"), at(&fresh, "/sessions/s"));
+        assert_eq!(
+            tree.get("/sessions/s").unwrap().hash(),
+            fresh.get("/sessions/s").unwrap().hash()
+        );
+    }
+    assert_eq!(at(&retained, "/sessions/s"), original);
+}
+
+#[test]
 fn an_unchanged_entry_is_published_with_the_same_value_object() {
     let mut registry = registry();
     chunk(&mut registry, "a", "one");
     let mut projector = Projector::default();
     let first = projector.project(&registry, &agent(), 1, 1);
     let second = projector.project(&registry, &agent(), 1, 1);
-    let entry = |tree: &BTreeMap<String, Spec>| match &tree["sessions"] {
-        Spec::Map(sessions) => match &sessions["s"] {
-            Spec::Object { children, .. } => match &children["entries"] {
-                Spec::List(entries) => match &entries[0] {
-                    Spec::Value(value, _) => value.clone(),
-                    _ => unreachable!(),
-                },
-                _ => unreachable!(),
-            },
-            _ => unreachable!(),
-        },
-        _ => unreachable!(),
+    let session = |tree: &BTreeMap<String, Spec>| {
+        let Spec::Map(sessions) = &tree["sessions"] else {
+            unreachable!()
+        };
+        let Spec::Shared(session) = &sessions["s"] else {
+            unreachable!()
+        };
+        session.clone()
     };
-    assert!(Arc::ptr_eq(&entry(&first), &entry(&second)));
+    assert!(Arc::ptr_eq(&session(&first), &session(&second)));
 }
 
 #[test]

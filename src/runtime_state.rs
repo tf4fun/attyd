@@ -1434,7 +1434,7 @@ impl SessionRegistry {
         let owner = self
             .sessions
             .get_mut(session_id)
-            .map(|entry| &mut entry.state)
+            .map(|entry| &mut *entry.state)
             .ok_or(MirrorError::UnknownSession)?;
         if owner.operation.as_ref().is_none_or(|operation| {
             operation.operation_id != operation_id || operation.kind.admission() != kind
@@ -1462,7 +1462,7 @@ impl SessionRegistry {
     fn live_owner(&self, session_id: &str) -> Result<&SessionState, RuntimeStateError> {
         self.sessions
             .get(session_id)
-            .map(|entry| &entry.state)
+            .map(|entry| &*entry.state)
             .filter(|owner| owner.live.is_some() && !in_cleanup(owner))
             .ok_or(RuntimeStateError::UnknownSession)
     }
@@ -1470,7 +1470,7 @@ impl SessionRegistry {
     fn live_owner_mut(&mut self, session_id: &str) -> Result<&mut SessionState, RuntimeStateError> {
         self.sessions
             .get_mut(session_id)
-            .map(|entry| &mut entry.state)
+            .map(|entry| &mut *entry.state)
             .filter(|owner| owner.live.is_some() && !in_cleanup(owner))
             .ok_or(RuntimeStateError::UnknownSession)
     }

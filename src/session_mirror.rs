@@ -34,7 +34,7 @@ impl SessionRegistry {
         if let Some(entry) = self.sessions.get_mut(&session_id) {
             state.live = entry.state.live.take();
             state.operation = entry.state.operation.take();
-            entry.state = state;
+            *entry.state = state;
         } else {
             self.sessions.insert(session_id, SessionEntry::new(state));
         }
@@ -341,11 +341,11 @@ impl SessionRegistry {
     }
 
     pub(crate) fn state(&self, session_id: &str) -> Option<&MirrorSessionState> {
-        self.sessions.get(session_id).map(|entry| &entry.state)
+        self.sessions.get(session_id).map(|entry| &*entry.state)
     }
 
     pub(crate) fn iter_states(&self) -> impl Iterator<Item = &MirrorSessionState> {
-        self.sessions.values().map(|entry| &entry.state)
+        self.sessions.values().map(|entry| &*entry.state)
     }
 
     pub(crate) fn can_begin(
@@ -432,7 +432,7 @@ impl SessionRegistry {
         let Some(session) = self
             .sessions
             .get_mut(session_id)
-            .map(|entry| &mut entry.state)
+            .map(|entry| &mut *entry.state)
         else {
             return;
         };
@@ -460,7 +460,7 @@ impl SessionRegistry {
     fn require_state(&self, session_id: &str) -> Result<&MirrorSessionState, MirrorError> {
         self.sessions
             .get(session_id)
-            .map(|entry| &entry.state)
+            .map(|entry| &*entry.state)
             .ok_or(MirrorError::UnknownSession)
     }
 
@@ -470,7 +470,7 @@ impl SessionRegistry {
     ) -> Result<&mut MirrorSessionState, MirrorError> {
         self.sessions
             .get_mut(session_id)
-            .map(|entry| &mut entry.state)
+            .map(|entry| &mut *entry.state)
             .ok_or(MirrorError::UnknownSession)
     }
 }

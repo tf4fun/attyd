@@ -66,7 +66,7 @@ pub(crate) struct MessageEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Chunk {
-    pub content: Value,
+    pub content: Arc<Value>,
     /// `ContentChunk._meta`.
     #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<Value>,
@@ -80,9 +80,63 @@ pub(crate) struct Chunk {
 pub(crate) struct ToolEntry {
     /// ACP's sparse `ToolCallUpdate`, reduced: a field is absent until the Agent
     /// provides it.
-    pub call: Value,
+    pub call: ToolCall,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notification_meta: Option<Value>,
+}
+
+// Split only the nested content blocks out of the opaque ACP fields. A sparse
+// status update must not copy the preceding tool result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub(crate) struct ToolCall {
+    #[serde(flatten)]
+    fields: Map<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<Vec<ToolItem>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ToolItem {
+    Block {
+        #[serde(flatten)]
+        fields: Map<String, Value>,
+        content: Arc<Value>,
+    },
+    Other(Value),
+}
+
+impl ToolCall {
+    fn patch(&mut self, mut patch: Map<String, Value>) {
+        if let Some(content) = patch.remove("content") {
+            self.fields.remove("content");
+            self.content = match content {
+                Value::Array(items) => Some(
+                    items
+                        .into_iter()
+                        .map(|item| match item {
+                            Value::Object(mut fields)
+                                if fields.get("type").and_then(Value::as_str)
+                                    == Some("content")
+                                    && fields.contains_key("content") =>
+                            {
+                                ToolItem::Block {
+                                    content: Arc::new(fields.remove("content").unwrap()),
+                                    fields,
+                                }
+                            }
+                            other => ToolItem::Other(other),
+                        })
+                        .collect(),
+                ),
+                other => {
+                    self.fields.insert("content".into(), other);
+                    None
+                }
+            };
+        }
+        self.fields.extend(patch);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,6 +218,7 @@ struct Sent {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Timeline {
+    prefix: Prefix,
     entries: Vec<Arc<Entry>>,
     prompts: Vec<Prompt>,
     places: HashMap<Entity, usize>,
@@ -174,7 +229,26 @@ pub(crate) struct Timeline {
     sent: Option<Sent>,
 }
 
+/// The identity of all entries except the last, plus turn and prompt inputs.
+/// It is cache metadata, not part of the timeline's logical equality.
+#[derive(Debug, Clone, Default)]
+struct Prefix(Arc<()>);
+
+impl PartialEq for Prefix {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
 impl Timeline {
+    pub(crate) fn prefix(&self) -> &Arc<()> {
+        &self.prefix.0
+    }
+
+    fn invalidate_prefix(&mut self) {
+        Arc::make_mut(&mut self.prefix.0);
+    }
+
     /// A load candidate: the replay reduced by the same reducer as live updates.
     #[cfg(test)]
     pub(crate) fn from_replay<'a>(
@@ -201,9 +275,9 @@ impl Timeline {
     pub(crate) fn embeds_terminal(&self, terminal_id: &str) -> bool {
         self.entries.iter().any(|entry| {
             matches!(&**entry, Entry::Tool(tool)
-                if tool.call.get("content").and_then(Value::as_array).is_some_and(|content| {
+                if tool.call.content.as_ref().is_some_and(|content| {
                     content.iter().any(|item| {
-                        item["type"] == "terminal" && item["terminalId"] == terminal_id
+                        matches!(item, ToolItem::Other(item) if item["type"] == "terminal" && item["terminalId"] == terminal_id)
                     })
                 }))
         })
@@ -217,6 +291,11 @@ impl Timeline {
             return;
         };
         let envelope = envelope.filter(|meta| !meta.is_null());
+        // Only joining a non-user message preserves all turn boundaries,
+        // output indices and prompt states. Appends invalidate in push().
+        if !matches!(kind, "agent_message_chunk" | "agent_thought_chunk") {
+            self.invalidate_prefix();
+        }
         match kind {
             "user_message_chunk" => self.chunk(Role::User, update, envelope),
             "agent_message_chunk" => self.chunk(Role::Agent, update, envelope),
@@ -243,6 +322,7 @@ impl Timeline {
     /// A permission request's `toolCall` is a `ToolCallUpdate`, reduced like one
     /// (§3.2), also without a preceding tool notification.
     pub(crate) fn reduce_permission_tool_call(&mut self, tool_call: &Value) {
+        self.invalidate_prefix();
         self.tool(tool_call, false, None);
     }
 
@@ -276,6 +356,7 @@ impl Timeline {
 
     /// The running prompt ended with `end`; its content stays whatever the outcome.
     pub(crate) fn end_prompt(&mut self, end: PromptEnd) {
+        self.invalidate_prefix();
         if let Some(prompt) = self.prompts.iter_mut().rev().find(|p| p.end.is_none()) {
             prompt.end = Some(end);
         }
@@ -328,6 +409,7 @@ impl Timeline {
     }
 
     fn push(&mut self, entry: Entry) -> usize {
+        self.invalidate_prefix();
         let index = self.entries.len();
         self.entries.push(Arc::new(entry));
         if self.sent.as_ref().is_some_and(|sent| sent.entry != index) {
@@ -437,17 +519,17 @@ impl Timeline {
         match self.places.get(&entity).copied() {
             Some(index) => {
                 if let Entry::Tool(tool) = Arc::make_mut(&mut self.entries[index]) {
-                    if let Some(call) = tool.call.as_object_mut() {
-                        call.extend(patch);
-                    }
+                    tool.call.patch(patch);
                     if let Some(envelope) = envelope {
                         tool.notification_meta = Some(envelope.clone());
                     }
                 }
             }
             None => {
+                let mut call = ToolCall::default();
+                call.patch(patch);
                 let index = self.push(Entry::Tool(ToolEntry {
-                    call: Value::Object(patch),
+                    call,
                     notification_meta: envelope.cloned(),
                 }));
                 self.places.insert(entity, index);
@@ -582,8 +664,8 @@ impl Timeline {
 }
 
 /// A content block: an object with a `type`.
-fn block(value: &Value) -> Option<Value> {
-    (value.get("type").and_then(Value::as_str).is_some()).then(|| value.clone())
+fn block(value: &Value) -> Option<Arc<Value>> {
+    (value.get("type").and_then(Value::as_str).is_some()).then(|| Arc::new(value.clone()))
 }
 
 /// The value's `_meta`; `null` is absent.
@@ -629,7 +711,7 @@ fn join(chunks: &mut Vec<Chunk>, chunk: Chunk) {
         && last.content["type"] == "text"
         && chunk.content["type"] == "text"
         && same_but_text(&last.content, &chunk.content)
-        && let Some(Value::String(text)) = last.content.get_mut("text")
+        && let Some(Value::String(text)) = Arc::make_mut(&mut last.content).get_mut("text")
     {
         text.push_str(chunk.content["text"].as_str().unwrap_or_default());
         return;

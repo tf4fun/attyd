@@ -13,6 +13,11 @@ use serde_json::Value;
 use super::super::Op;
 use super::super::tree_doc::ErrorSummary;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ENCODINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One event: the first of a stream names its `instance`; a commit or a catch-up carries
 /// `changes`; a checkpoint carries `check`.
 #[cfg_attr(test, derive(Debug, Clone, PartialEq, Deserialize))]
@@ -30,7 +35,7 @@ pub(crate) struct Event {
 impl Event {
     /// The domain extends End with a bounded error summary. Serialize changes by
     /// reference, using the same writer for SSE and polling.
-    pub(crate) fn frame(&self, limits: &Limits) -> (Vec<u8>, bool) {
+    pub(crate) fn frame(&self, limits: &Limits) -> (Vec<u8>, Option<usize>) {
         #[derive(Serialize)]
         struct Frame<'a> {
             #[serde(flatten)]
@@ -55,8 +60,10 @@ impl Event {
             changes: self.changes.as_deref(),
             check: self.check.as_deref(),
         };
+        #[cfg(test)]
+        ENCODINGS.with(|count| count.set(count.get() + 1));
         match bounded(&frame, limits.max_event, true) {
-            Ok(bytes) => (bytes, false),
+            Ok(bytes) => (bytes, None),
             Err(bytes) => {
                 // The entire cut is rejected, including any paths that would have fit.
                 let marker = wire::Event {
@@ -70,7 +77,7 @@ impl Event {
                 };
                 (
                     bounded(&marker, limits.max_event, true).expect("fixed hello fits 512 bytes"),
-                    true,
+                    Some(bytes),
                 )
             }
         }

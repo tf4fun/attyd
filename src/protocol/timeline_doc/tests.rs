@@ -140,3 +140,63 @@ fn every_position_that_carries_a_block_is_published_as_a_reference() {
     assert_eq!(entries[3]["kind"], "plan");
     assert_eq!(index.len(), 1, "one image shared by three positions is kept once");
 }
+
+#[test]
+fn large_attachment_shares_storage() {
+    let timeline = timeline(&[json!({"sessionUpdate":"agent_message_chunk",
+        "content":{"type":"image","data":"x".repeat(1 << 20)}})]);
+    let entry = &timeline.entries()[0];
+    let Entry::Message(message) = &**entry else {
+        unreachable!()
+    };
+    let mut index = AttachmentIndex::default();
+    let ((_, ids), stats) = crate::test_allocations::measure_allocations(|| {
+        publish_entry_referencing(entry, &mut index)
+    });
+    let held = index.get(&ids[0]).unwrap();
+    let source: &Value = &message.chunks[0].content;
+    let copies = usize::from(!std::ptr::eq(source, held));
+    eprintln!("attachment bytes=1048576 extra_retained_copies={copies} allocation={stats:?}");
+    assert_eq!(copies, 0);
+    assert!(stats.requested_bytes < 64 * 1024);
+    index.release(&ids);
+    assert!(index.get(&ids[0]).is_none());
+}
+
+#[test]
+fn tool_and_compaction_blocks_outlive_the_entry_only_while_indexed() {
+    let timeline = timeline(&[
+        json!({"sessionUpdate":"tool_call","toolCallId":"t",
+            "content":[{"type":"content","content":image()}]}),
+        json!({"sessionUpdate":"compaction_update","compactionId":"c","summary":[
+            {"type":"resource","resource":{"uri":"file:///a","text":"data"}}
+        ]}),
+    ]);
+    let mut index = AttachmentIndex::default();
+    let blocks: Vec<_> = timeline
+        .entries()
+        .iter()
+        .map(|entry| {
+            let block = match &**entry {
+                Entry::Tool(tool) => {
+                    let ToolItem::Block { content, .. } = &tool.call.content.as_ref().unwrap()[0]
+                    else {
+                        panic!()
+                    };
+                    content
+                }
+                Entry::Compaction(compaction) => &compaction.summary[0].content,
+                _ => panic!(),
+            };
+            let (_, ids) = publish_entry_referencing(entry, &mut index);
+            assert!(std::ptr::eq(block.as_ref(), index.get(&ids[0]).unwrap()));
+            (Arc::downgrade(block), ids)
+        })
+        .collect();
+    drop(timeline);
+    for (block, ids) in blocks {
+        assert!(block.upgrade().is_some());
+        index.release(&ids);
+        assert!(block.upgrade().is_none());
+    }
+}

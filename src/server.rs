@@ -1215,13 +1215,13 @@ async fn tree_stream(query: &str, state: AppState) -> Response {
     }
     let subscription = state.bridge.publication.lock().feed.subscribe_tree(&query);
     state.bridge.serve_streams().await;
-    let stream = futures::stream::unfold(Some((subscription, query.limits())), |cursor| async move {
-        let (subscription, limits) = cursor?;
-        let (bytes, done) = match tokio::time::timeout(HEARTBEAT, subscription.next_event()).await {
-            Ok(event) => event?.frame(&limits),
-            Err(_) => (b":keepalive\n\n".to_vec(), false),
+    let stream = futures::stream::unfold(Some(subscription), |cursor| async move {
+        let subscription = cursor?;
+        let (bytes, done) = match tokio::time::timeout(HEARTBEAT, subscription.next_frame()).await {
+            Ok(event) => event?,
+            Err(_) => (axum::body::Bytes::from_static(b":keepalive\n\n"), false),
         };
-        Some((Ok::<_, Infallible>(bytes), (!done).then_some((subscription, limits))))
+        Some((Ok::<_, Infallible>(bytes), (!done).then_some(subscription)))
     });
     (
         [(header::CONTENT_TYPE, "text/event-stream"), (header::CACHE_CONTROL, "no-cache")],
