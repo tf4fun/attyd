@@ -5,10 +5,11 @@
 //! publishes of `W`: its `op`, its `ops` and, for a session, `heldSince`. The same rule is in
 //! `shared/outcome.ts`; both replay `tests/fixtures/protocol-r4-outcome-vectors.json`.
 
-use branchsync_core::{Head, Query, Record, Status, Target};
+use branchsync_core::{EntryRef, HeadRef, OutcomeIndex, QueryRef, resolve_outcome};
 #[cfg(test)]
 use serde::Serialize;
 
+#[cfg(test)]
 /// One record of a target's log, as far as the rule reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Logged {
@@ -16,6 +17,7 @@ pub(crate) struct Logged {
     pub after: Option<String>,
 }
 
+#[cfg(test)]
 /// What the tree publishes of a target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TargetState {
@@ -68,54 +70,20 @@ pub(crate) enum Outcome {
 }
 
 impl Request {
-    fn check<'a>(
-        &self,
-        instance: &str,
-        target: Option<&'a Target>,
-    ) -> branchsync_core::Outcome<'a> {
-        let query = Query {
-            instance: self.instance.clone(),
-            expect: self.expect.clone(),
-            at: self.at,
-        };
-        branchsync_core::outcome(instance, target, &self.id, &query)
-    }
-}
-
-impl TargetState {
-    /// Only the ID chain participates in resolution. Never serve these skeletal
-    /// records: the published ACP record also carries status and error details.
-    fn into_target(self) -> Target {
-        let head = |id, after| Head {
-            id,
-            after,
-            kind: String::new(),
-            status: Status::Completed,
-        };
-        Target {
-            held_since: self.held_since.unwrap_or(0),
-            head: head(self.op, None),
-            ops: self
-                .ops
-                .into_iter()
-                .map(|r| Record {
-                    head: head(r.id, r.after),
-                    rev: 0,
-                })
-                .collect(),
-        }
+    fn query(&self) -> QueryRef<'_> {
+        QueryRef { instance: &self.instance, expect: &self.expect, at: self.at }
     }
 }
 
 #[cfg(test)]
 fn outcome(target: &TargetState, request: &Request) -> Outcome {
-    use branchsync_core::Outcome as Answer;
-    match request.check(&target.instance, Some(&target.clone().into_target())) {
-        Answer::Admitted { record } => Outcome::Admitted {
-            record: record.head.id.clone(),
-        },
+    use OutcomeIndex as Answer;
+    let head = HeadRef { id: &target.op, held_since: target.held_since.unwrap_or(0) };
+    let log = target.ops.iter().map(|r| EntryRef { id: &r.id, after: r.after.as_deref() });
+    match resolve_outcome(&target.instance, Some(head), log, &request.id, request.query()) {
+        Answer::Admitted { index } => Outcome::Admitted { record: target.ops[index].id.clone() },
         Answer::Open => Outcome::Open,
-        Answer::Superseded => Outcome::Superseded,
+        Answer::Superseded { .. } => Outcome::Superseded,
         Answer::Unknown { reason } => Outcome::Unknown {
             reason: match reason {
                 "restarted" => Reason::Restarted,
@@ -127,23 +95,19 @@ fn outcome(target: &TargetState, request: &Request) -> Outcome {
     }
 }
 
+#[cfg(test)]
 /// What the tree publishes of `target`: `global`, `catalog` or `sessions/<id>` (the ID as in a
 /// path, escaped). `None` when the target is not in the tree.
 pub(crate) fn state_of(tree: &super::tree::Tree, target: &str) -> Option<TargetState> {
     let node = tree.get(&format!("/{target}"))?;
-    let op = tree.get(&format!("/{target}/op"))?.as_value()?.0["id"]
-        .as_str()?
-        .to_string();
+    let op = tree.get(&format!("/{target}/op"))?.as_value()?.0["id"].as_str()?.to_string();
     let ops = tree
         .get(&format!("/{target}/ops"))?
         .items()
         .iter()
         .filter_map(|record| {
             let (record, _) = record.as_value()?;
-            Some(Logged {
-                id: record["id"].as_str()?.to_string(),
-                after: record["after"].as_str().map(String::from),
-            })
+            Some(Logged { id: record["id"].as_str()?.to_string(), after: record["after"].as_str().map(String::from) })
         })
         .collect();
     Some(TargetState {
@@ -157,26 +121,29 @@ pub(crate) fn state_of(tree: &super::tree::Tree, target: &str) -> Option<TargetS
 /// The body of `GET /api/v2/targets/{target}/ops/{id}`: the outcome of `request` against the tree,
 /// an admitted one with its record. A session the bridge does not hold is one released since the
 /// client held it; `None` for a target that does not exist.
-pub(crate) fn resolve(
-    tree: &super::tree::Tree,
-    target: &str,
-    request: &Request,
-) -> Option<serde_json::Value> {
-    let state = state_of(tree, target).map(TargetState::into_target);
-    if state.is_none() && !target.starts_with("sessions/") {
+pub(crate) fn resolve(tree: &super::tree::Tree, target: &str, request: &Request) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let node = tree.get(&format!("/{target}"));
+    let head = node.and_then(|node| {
+        Some(HeadRef {
+            id: node.child("op")?.as_value()?.0["id"].as_str()?,
+            held_since: node.field("heldSince").and_then(serde_json::Value::as_u64).unwrap_or(0),
+        })
+    });
+    if head.is_none() && !target.starts_with("sessions/") {
         return None;
     }
-    let result = request.check(tree.instance(), state.as_ref());
-    if let branchsync_core::Outcome::Admitted { record } = result {
-        let log = tree.get(&format!("/{target}/ops"))?;
-        let held = log
-            .items()
-            .iter()
-            .filter_map(|item| item.as_value())
-            .find(|(value, _)| value["id"] == record.head.id);
-        return Some(serde_json::json!({ "outcome": "admitted", "record": held?.0 }));
-    }
-    Some(serde_json::to_value(result).expect("an outcome serializes"))
+    let records = node.and_then(|n| n.child("ops")).map_or(&[][..], |n| n.items());
+    let log = records.iter().map(|item| {
+        let record = item.as_value().expect("operation record").0;
+        EntryRef { id: record["id"].as_str().expect("operation ID"), after: record["after"].as_str() }
+    });
+    Some(match resolve_outcome(tree.instance(), head, log, &request.id, request.query()) {
+        OutcomeIndex::Admitted { index } => json!({ "outcome": "admitted", "record": records[index].as_value()?.0 }),
+        OutcomeIndex::Open => json!({ "outcome": "open" }),
+        OutcomeIndex::Superseded { .. } => json!({ "outcome": "superseded" }),
+        OutcomeIndex::Unknown { reason } => json!({ "outcome": "unknown", "reason": reason }),
+    })
 }
 
 #[cfg(test)]

@@ -45,38 +45,30 @@ pub(crate) fn state_before(text: &str, offset: usize) -> Hash {
     hash::segments(&text[..offset]).fold(ZERO, branchsync_core::chain)
 }
 
-/// The window of `text` for `bytes = N`.
-pub(crate) fn window(text: &str, bytes: usize) -> TextWindow {
-    let held = branchsync_core::Window::new(text, bytes);
-    TextWindow {
-        length: held.length as u64,
-        offset: held.offset as u64,
-        before: held.before,
-        text: held.text,
+impl From<branchsync_core::Window> for TextWindow {
+    fn from(held: branchsync_core::Window) -> Self {
+        Self { length: held.length as u64, offset: held.offset as u64, before: held.before, text: held.text }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn window(text: &str, bytes: usize) -> TextWindow {
+    branchsync_core::Window::new(text, bytes).into()
 }
 
 /// A window whose prefix chain was already computed by the published node.
 pub(crate) fn window_cached(text: &str, bytes: usize, chain: &hash::TextChain) -> TextWindow {
-    // No prefix to rehash when the window holds everything. Keep v2's field order.
-    if text.len() <= bytes {
-        return window(text, bytes);
-    }
-    let offset = chain.window_offset(text.len(), bytes);
-    TextWindow {
-        length: text.len() as u64,
-        offset: offset as u64,
-        before: state_wire(&chain.before(offset)),
-        text: text[offset..].to_string(),
-    }
+    chain.window(text, bytes).into()
 }
 
-/// `value` with each text position of `rule` replaced by its window.
 #[cfg(test)]
 pub(crate) fn window_value(rule: TextRule, value: &Value, bytes: usize) -> Value {
-    hash::map_text(rule, value, |_, text| {
-        serde_json::to_value(window(text, bytes)).expect("a window serializes")
-    })
+    let mut out = value.clone();
+    for pointer in hash::text_pointers(rule, value) {
+        let slot = out.pointer_mut(&pointer).unwrap();
+        *slot = serde_json::to_value(window(slot.as_str().unwrap(), bytes)).expect("a window serializes");
+    }
+    out
 }
 
 /// The hash of a value that holds its text positions as windows, as a client computes it

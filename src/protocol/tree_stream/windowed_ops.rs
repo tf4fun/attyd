@@ -108,7 +108,7 @@ fn text_append(path: &str, full: &str, appended: usize, bytes: usize, chain: &Te
     if !appends(appended, bytes) {
         return whole_window(path, full, bytes, chain, replaced);
     }
-    let (old_offset, new_offset) = (chain.window_offset(full.len() - appended, bytes), chain.window_offset(full.len(), bytes));
+    let (old_offset, new_offset) = (chain.window_offset(bytes.saturating_add(appended)), chain.window_offset(bytes));
     let held = |member: &str| diff::child(path, member);
     let mut ops = vec![
         Op::Append { path: held("text"), tail: AppendTail::Text { text: full[full.len() - appended..].to_string() } },
@@ -120,7 +120,7 @@ fn text_append(path: &str, full: &str, appended: usize, bytes: usize, chain: &Te
         ops.push(Op::Set { path: held("offset"), value: Value::from(new_offset as u64) });
         ops.push(Op::Set {
             path: held("before"),
-            value: Value::String(state_wire(&chain.before(new_offset))),
+            value: Value::String(state_wire(&chain.before(new_offset).expect("segment boundary"))),
         });
     }
     ops
