@@ -12,7 +12,6 @@ use axum::extract::{DefaultBodyLimit, Path, RawQuery, Request, State};
 use axum::http::Method;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 #[cfg(not(feature = "dev"))]
@@ -162,7 +161,7 @@ impl BridgeHubState {
 
 struct BridgeHub {
     options: Arc<Options>,
-    /// The published documents and the v2 streams, shared by the
+    /// The published documents and the BranchSync streams, shared by the
     /// generations (protocol §5.4).
     publication: Publication,
     state: Mutex<BridgeHubState>,
@@ -620,10 +619,11 @@ fn app_router(options: &Options, bridge: Arc<BridgeHub>) -> Router {
     let dev_proxy = options.dev_server.as_deref().map(DevProxy::new);
     Router::new()
         .route("/api/health", get(health))
-        .route("/api/v2/stream", get(feed_stream))
-        .route("/api/v2/sessions/{*read}", get(read_session))
-        .route("/api/v2/nodes/{*node}", get(read_node))
-        .route("/api/v2/targets/{*target}", get(read_target).post(write_target))
+        .route("/bs/v1/stream", get(feed_stream))
+        .route("/bs/v1/read", get(read_batch))
+        .route("/bs/v1/sessions/{*read}", get(read_session))
+        .route("/bs/v1/nodes/{*node}", get(read_node))
+        .route("/bs/v1/targets/{*target}", get(read_target).post(write_target))
         .fallback(move |request: Request| frontend(dev_proxy.clone(), request))
         .layer(DefaultBodyLimit::disable())
         .layer(CompressionLayer::new())
@@ -686,7 +686,7 @@ async fn read_session(
 ) -> Response {
     let segments: Option<Vec<String>> = uri
         .path()
-        .strip_prefix("/api/v2/sessions/")
+        .strip_prefix("/bs/v1/sessions/")
         .unwrap_or_default()
         .split('/')
         .map(path_segment)
@@ -932,7 +932,7 @@ fn op_write(headers: &HeaderMap, body: &[u8]) -> Result<OpWrite, Response> {
     })
 }
 
-/// `POST /api/v2/targets/{target}/…` (protocol revision 4 §8): the writes of a target named
+/// `POST /bs/v1/targets/{target}/…` (protocol revision 4 §8): the writes of a target named
 /// `global`, `catalog` or `sessions/<id>`: operations (every one answered `202` when admitted, none
 /// holding its response open; the result arrives in the tree), actions and resource actions.
 async fn write_target(
@@ -943,7 +943,7 @@ async fn write_target(
 ) -> Response {
     let segments: Option<Vec<String>> = uri
         .path()
-        .strip_prefix("/api/v2/targets/")
+        .strip_prefix("/bs/v1/targets/")
         .unwrap_or_default()
         .split('/')
         .map(path_segment)
@@ -957,7 +957,7 @@ async fn write_target(
     write_in(state, scope, rest, headers, body).await
 }
 
-/// `GET /api/v2/targets/{target}/ops/{id}?expect=<e>&instance=<i>&at=<version>` (protocol revision
+/// `GET /bs/v1/targets/{target}/ops/{id}?expect=<e>&instance=<i>&at=<version>` (protocol revision
 /// 4 §9.3): what became of the request `(id, e)` written to the target, made while the client held
 /// instance `i` and the target at path version `at`. It starts, loads and holds nothing.
 async fn read_target(
@@ -968,7 +968,7 @@ async fn read_target(
     use crate::protocol::outcome::{Request, resolve};
     let segments: Option<Vec<String>> = uri
         .path()
-        .strip_prefix("/api/v2/targets/")
+        .strip_prefix("/bs/v1/targets/")
         .unwrap_or_default()
         .split('/')
         .map(path_segment)
@@ -1107,14 +1107,14 @@ async fn write_in(
     (StatusCode::ACCEPTED, axum::Json(wire::OpAccepted { op })).into_response()
 }
 
-/// `GET /api/v2/stream?follow=…` (protocol revision 4 §6): the events of the paths of the state
+/// `GET /bs/v1/stream?follow=…` (protocol revision 4 §6): the events of the paths of the state
 /// tree it follows, without SSE ids, with a heartbeat while idle. Dropping the body closes the
 /// subscription.
 async fn feed_stream(RawQuery(query): RawQuery, State(state): State<AppState>) -> Response {
     tree_stream(query.as_deref().unwrap_or(""), state).await
 }
 
-/// `GET /api/v2/nodes/{path}/segments/{i}?at=<version>` (protocol revision 4 §7.1): one segment
+/// `GET /bs/v1/nodes/{path}/segments/{i}?at=<version>` (protocol revision 4 §7.1): one segment
 /// of the text position at `path`, as it was at the version the client holds it at. It starts,
 /// loads and holds nothing.
 async fn read_node(
@@ -1130,30 +1130,41 @@ async fn read_node(
     let requested = format!("/{node}");
     // A legal node takes precedence over the paging suffix: `segments` can itself be an ID.
     if is_path(&requested) && is_node(&requested) {
-        return read_path(&requested, query.as_deref().unwrap_or(""), state).await;
+        return read_paths(Some(&requested), query.as_deref().unwrap_or(""), state).await;
     }
     let Some((path, index)) = node.rsplit_once("/segments/") else {
-        return read_path(&requested, query.as_deref().unwrap_or(""), state).await;
+        return read_paths(Some(&requested), query.as_deref().unwrap_or(""), state).await;
     };
     let Ok(index) = index.parse::<usize>() else {
         return invalid(format!("not a segment index: {index:?}"));
     };
-    let mut at = None;
+    let (mut at, mut instance) = (None, None);
     for (key, value) in url::form_urlencoded::parse(query.as_deref().unwrap_or("").as_bytes()) {
-        match (key.as_ref(), value.parse::<u64>()) {
-            ("at", Ok(version)) if at.replace(version).is_none() => {}
+        match key.as_ref() {
+            "instance" if !value.is_empty() && instance.is_none() => instance = Some(value.into_owned()),
+            "at" if at.is_none() => {
+                let Some(version) = value.parse::<u64>().ok().filter(|n| *n <= branchsync_core::MAX_REV) else {
+                    return invalid("invalid at".into());
+                };
+                at = Some(version);
+            }
             _ => return invalid(format!("not a read parameter: {key}={value}")),
         }
     }
-    let Some(at) = at else {
-        return invalid("a segment is read at a version: at=<version>".into());
+    let (Some(at), Some(instance)) = (at, instance) else {
+        return invalid("a segment needs instance and at".into());
     };
     let read = state
         .bridge
         .publication
         .lock()
         .feed
-        .with_tree(|tree| read_segment(tree, &format!("/{path}"), index, at));
+        .with_tree(|tree| {
+            if instance != tree.instance() {
+                return SegmentRead::Stale;
+            }
+            read_segment(tree, &format!("/{path}"), index, at)
+        });
     match read {
         SegmentRead::Segment(segment) => axum::Json(segment).into_response(),
         SegmentRead::NotFound => protocol_error(
@@ -1168,67 +1179,26 @@ async fn read_node(
     }
 }
 
-/// `GET /api/v2/nodes/{path}?instance&have&window&cwd` (protocol revision 4 §7.1): what a stream's
-/// first event would carry for the path, or `unchanged` when the client holds the instance and the
-/// path has not changed since `have`. Like a short subscription it observes the session of a
-/// session or view path: it may start its load (with `cwd`), holds it while it is served, and
-/// restarts its unobserved timer. A poll during a load returns what exists.
-async fn read_path(path: &str, query: &str, state: AppState) -> Response {
-    use crate::protocol::tree_stream::params::{Follow, StreamQuery, is_path, session_of};
-    let invalid = |message: String| {
-        protocol_error(StatusCode::BAD_REQUEST, ProtocolError::new(ErrorCode::InvalidRequest, message))
+async fn read_batch(RawQuery(query): RawQuery, State(state): State<AppState>) -> Response {
+    read_paths(None, query.as_deref().unwrap_or(""), state).await
+}
+
+/// A single short subscription gives the whole poll one consistent publication cut,
+/// including on-demand views. It holds cold sessions while scheduling their loads.
+async fn read_paths(single: Option<&str>, query: &str, state: AppState) -> Response {
+    let query = match crate::protocol::tree_stream::params::parse_read_query(query, single) {
+        Ok(query) => query,
+        Err(error) => return protocol_error(StatusCode::BAD_REQUEST, error),
     };
-    if !is_path(path) {
-        return invalid(format!("not a path: {path:?}"));
-    }
-    if !crate::protocol::tree_stream::params::is_node(path) {
-        return invalid(format!("not a node of the tree: {path:?}"));
-    }
-    let (mut instance, mut have, mut window, mut cwd) = (None, None, None, None);
-    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
-        let fresh = match key.as_ref() {
-            "instance" => !value.is_empty() && instance.replace(value.to_string()).is_none(),
-            "have" => value.parse::<u64>().ok().is_some_and(|version| have.replace(version).is_none()),
-            "window" => value
-                .parse::<usize>()
-                .ok()
-                .filter(|bytes| *bytes >= crate::protocol::hash::L)
-                .is_some_and(|bytes| window.replace(bytes).is_none()),
-            "cwd" => !value.is_empty() && cwd.replace(value.to_string()).is_none(),
-            _ => false,
-        };
-        if !fresh {
-            return invalid(format!("not a read parameter: {key}={value}"));
-        }
-    }
-    if have.is_some() && instance.is_none() {
-        return invalid("have needs the instance it belongs to".into());
-    }
-    let stream = StreamQuery {
-        instance,
-        follow: vec![Follow { path: path.to_string(), have, window }],
-        cwd: session_of(path).zip(cwd).into_iter().collect(),
-    };
-    // A short subscription: it holds the session while the read is served, and dropping it
-    // restarts the session's unobserved timer. Its first event is the answer.
-    let subscription = state.bridge.publication.lock().feed.subscribe_tree_reading(&stream);
+    let subscription = state.bridge.publication.lock().feed.subscribe_tree_reading(&query);
     state.bridge.serve_streams().await;
-    let Some(first) = subscription.next_json().await else {
-        return protocol_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ProtocolError::new(ErrorCode::Unavailable, "the server is shutting down"),
-        );
+    let Some(first) = subscription.next_event().await else {
+        return refused(ProtocolError::new(ErrorCode::Unavailable, "the server is shutting down"));
     };
-    let first: Value = serde_json::from_str(&first).expect("an event is JSON");
-    let change = first["changes"][0].clone();
-    let unchanged = change["snapshot"]["node"] == json!({ "same": true });
-    let mut body = json!({ "instance": first["instance"], "rev": first["rev"] });
-    if unchanged {
-        body["unchanged"] = json!(true);
-    } else {
-        body["change"] = change;
+    match first.read(&query, single.is_some()) {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Err(_) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     }
-    axum::Json(body).into_response()
 }
 
 /// The stream of the paths `query` follows, one JSON event per SSE message.
@@ -1245,20 +1215,22 @@ async fn tree_stream(query: &str, state: AppState) -> Response {
     }
     let subscription = state.bridge.publication.lock().feed.subscribe_tree(&query);
     state.bridge.serve_streams().await;
-    let stream = futures::stream::unfold(subscription, |subscription| async move {
-        let data = subscription.next_json().await?;
-        Some((
-            Ok::<_, Infallible>(SseEvent::default().data(data)),
-            subscription,
-        ))
+    let stream = futures::stream::unfold(Some((subscription, query.limits())), |cursor| async move {
+        let (subscription, limits) = cursor?;
+        let (bytes, done) = match tokio::time::timeout(HEARTBEAT, subscription.next_event()).await {
+            Ok(event) => event?.frame(&limits),
+            Err(_) => (b":keepalive\n\n".to_vec(), false),
+        };
+        Some((Ok::<_, Infallible>(bytes), (!done).then_some((subscription, limits))))
     });
-    Sse::new(stream)
-        .keep_alive(KeepAlive::new().interval(HEARTBEAT))
-        .into_response()
+    (
+        [(header::CONTENT_TYPE, "text/event-stream"), (header::CACHE_CONTROL, "no-cache")],
+        axum::body::Body::from_stream(stream),
+    ).into_response()
 }
 
 async fn frontend(proxy: Option<DevProxy>, request: Request) -> Response {
-    if request.uri().path() == "/api" || request.uri().path().starts_with("/api/") {
+    if ["/api", "/bs"].iter().any(|prefix| request.uri().path().strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))) {
         return (
             StatusCode::NOT_FOUND,
             axum::Json(wire::HostError {

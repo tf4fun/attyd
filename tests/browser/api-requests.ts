@@ -7,7 +7,7 @@ export interface ApiRequests {
   v1: string[];
   /** Every stream subscription the page opened. */
   streams: URL[];
-  /** One-off `GET /api/v2/nodes/…` reads. */
+  /** One-off `GET /bs/v1/nodes/…` reads. */
   reads: URL[];
   /** Operation writes: the scope and the request body. */
   ops: Array<{ scope: string; kind: string; body: Record<string, unknown> }>;
@@ -21,7 +21,7 @@ export interface ApiRequests {
 
 /**
  * Records the API requests a page sends. Assertions on counts first establish
- * that the page uses v2 at all (a stream was opened), so a zero count means the
+ * that the page uses BranchSync v1 at all (a stream was opened), so a zero count means the
  * page did not send the request, not that a matcher found nothing.
  */
 export function trackApi(page: Page): ApiRequests {
@@ -31,12 +31,12 @@ export function trackApi(page: Page): ApiRequests {
     const path = url.pathname;
     if (path.startsWith("/api/v1")) requests.v1.push(`${request.method()} ${path}`);
     if (path.includes("/process")) requests.process.push(path);
-    if (path === "/api/v2/stream") requests.streams.push(url);
-    if (path.startsWith("/api/v2/nodes/") && request.method() === "GET") requests.reads.push(url);
-    if (!path.startsWith("/api/v2/targets/")) return;
-    const ops = /^\/api\/v2\/targets\/(.+)\/ops$/u.exec(path);
-    const action = /^\/api\/v2\/targets\/(.+)\/resources\/([^/]+)\/([^/]+)$/u.exec(path);
-    const control = /^\/api\/v2\/targets\/(.+)\/actions\/([^/]+)$/u.exec(path);
+    if (path === "/bs/v1/stream") requests.streams.push(url);
+    if ((path === "/bs/v1/read" || path.startsWith("/bs/v1/nodes/")) && request.method() === "GET") requests.reads.push(url);
+    if (!path.startsWith("/bs/v1/targets/")) return;
+    const ops = /^\/bs\/v1\/targets\/(.+)\/ops$/u.exec(path);
+    const action = /^\/bs\/v1\/targets\/(.+)\/resources\/([^/]+)\/([^/]+)$/u.exec(path);
+    const control = /^\/bs\/v1\/targets\/(.+)\/actions\/([^/]+)$/u.exec(path);
     if (request.method() === "GET") requests.reads.push(url);
     else if (ops != null) {
       const body = request.postDataJSON() as Record<string, unknown>;
@@ -74,7 +74,7 @@ export function scopesOf(url: URL): string[] {
 
 /** The value at `path` of the tree, as a read of the node answers (design §7.1). */
 export async function nodeValue(request: APIRequestContext, path: string, origin = ""): Promise<any> {
-  const body = (await (await request.get(`${origin}/api/v2/nodes${path}`)).json()) as {
+  const body = (await (await request.get(`${origin}/bs/v1/nodes${path}`)).json()) as {
     change?: { snapshot?: { node?: { v?: unknown } } };
   };
   return body.change?.snapshot?.node?.v;

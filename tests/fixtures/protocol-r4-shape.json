@@ -1,5 +1,5 @@
 {
- "comment": "The shape of the revision 4 tree (docs/protocol-r4-design.md \u00a74.2): the kind of each node by its path, `*` standing for one token, with the text rule of a value node and the child names of an object. The bridge's tree is checked against it (src/protocol/tree_doc) and so is the client's reading of it (shared/tree-shape.ts).",
+ "comment": "The shape of the revision 4 tree (docs/protocol.md \u00a74.2): the kind of each node by its path, `*` standing for one token, with the text rule of a value node and the child names of an object. The bridge's tree is checked against it (src/protocol/tree_doc) and so is the client's reading of it (shared/tree-shape.ts).",
  "nodes": [
   {
    "path": "/global",
@@ -242,6 +242,25 @@
   {
    "path": "/views/*",
    "kind": "map"
+  },
+  {
+   "path": "/views/*/device",
+   "kind": "map"
+  },
+  {
+   "path": "/views/*/device/status",
+   "kind": "value",
+   "rule": "none"
+  },
+  {
+   "path": "/views/*/device/interaction",
+   "kind": "value",
+   "rule": "none"
+  },
+  {
+   "path": "/views/*/device/output",
+   "kind": "value",
+   "rule": "outputView"
   },
   {
    "path": "/views/*/output",

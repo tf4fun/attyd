@@ -13,7 +13,7 @@ use super::documents::ProtocolError;
 // ---------------------------------------------------------------------------
 // Operations (protocol §6)
 
-/// `POST /api/v2/targets/{target}/ops` (§6.1).
+/// `POST /bs/v1/targets/{target}/ops` (§6.1).
 /// New operations carry a client-chosen identity; cancellation acts on `expect`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -273,7 +273,7 @@ pub(crate) struct TerminalResize {
 // Reads (protocol §8)
 
 
-/// `GET /api/v2/sessions/{id}/files?query=`.
+/// `GET /bs/v1/sessions/{id}/files?query=`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct ContextMatches {
@@ -292,7 +292,7 @@ pub(crate) struct ContextMatch {
     pub size: u64,
 }
 
-/// `GET /api/v2/sessions/{id}/files/content?path=`.
+/// `GET /bs/v1/sessions/{id}/files/content?path=`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct ContextRead {

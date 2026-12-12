@@ -15,9 +15,9 @@ pub(crate) enum Text {
     Tail,
 }
 
-/// BranchSync walks the JSON and emits relative paths. Adapt only the v2
+/// BranchSync walks the JSON and emits relative paths. Adapt the tree
 /// policies: empty values grow by set, shrinking arrays are replaced, and
-/// only terminal tails trim (in UTF-16 units, never byte counts).
+/// only terminal tails trim in UTF-8 bytes.
 pub(crate) fn diff(
     path: &str,
     old: &Value,
@@ -83,7 +83,7 @@ fn diff_tail(path: &str, old: &str, new: &str, ops: &mut Vec<Op>) -> bool {
     if start > 0 {
         ops.push(Op::Trim {
             path: path.into(),
-            count: old[..start].encode_utf16().count(),
+            count: start,
         });
     }
     let appended = &new[old.len() - start..];
@@ -128,38 +128,27 @@ fn tail_overlap(old: &str, new: &str) -> usize {
     old.len() - matched
 }
 
-/// Convert a v2 trim to a byte boundary before applying the atomic patch.
+#[cfg(test)]
+impl From<Op> for Patch {
+    fn from(op: Op) -> Self {
+        match op {
+            Op::Set { path, value } => Patch::Set { path, value },
+            Op::Remove { path } => Patch::Remove { path },
+            Op::Append { path, tail } => Patch::Append {
+                path,
+                tail: match tail {
+                    AppendTail::Text { text } => Tail::Text(text),
+                    AppendTail::Values { values } => Tail::Values(values),
+                },
+            },
+            Op::Trim { path, count } => Patch::Trim { path, count },
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn apply(document: &mut Value, op: &Op) -> Result<(), branchsync_core::InvalidPatch> {
-    let patch = match op.clone() {
-        Op::Set { path, value } => Patch::Set { path, value },
-        Op::Remove { path } => Patch::Remove { path },
-        Op::Append { path, tail } => Patch::Append {
-            path,
-            tail: match tail {
-                AppendTail::Text { text } => Tail::Text(text),
-                AppendTail::Values { values } => Tail::Values(values),
-            },
-        },
-        Op::Trim { path, count } => {
-            let count = match document.pointer(&path).and_then(Value::as_str) {
-                Some(text) => {
-                    let mut units = 0;
-                    text.char_indices()
-                        .find_map(|(byte, ch)| {
-                            let at = units;
-                            units += ch.len_utf16();
-                            (at == count).then_some(byte)
-                        })
-                        .or_else(|| (units == count).then_some(text.len()))
-                        .ok_or(branchsync_core::InvalidPatch)?
-                }
-                None => count,
-            };
-            Patch::Trim { path, count }
-        }
-    };
-    branchsync_core::apply(document, &[patch])
+    branchsync_core::apply(document, &[op.clone().into()])
 }
 
 #[cfg(test)]
@@ -234,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn suffixes_and_empty_growth_keep_the_v2_set_shape() {
+    fn suffixes_and_empty_growth_keep_the_set_shape() {
         let old = json!({"tags": ["a", "b"], "title": "😀ok", "empty": ""});
         let new = json!({"tags": ["b"], "title": "ok", "empty": "first"});
         assert_eq!(
@@ -248,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_tails_trim_utf16_units_and_append() {
+    fn bounded_tails_trim_utf8_bytes_and_append() {
         let tail = |path: &str| {
             if path.ends_with("/output") {
                 Text::Tail
@@ -261,7 +250,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ops(&old, &new, tail)).unwrap(),
             json!([
-                { "op": "trim", "path": "/t/output", "count": 2 },
+                { "op": "trim", "path": "/t/output", "count": 4 },
                 { "op": "append", "path": "/t/output", "text": "ef" },
             ])
         );
@@ -306,7 +295,7 @@ mod tests {
             json!({ "op": "append", "path": "/a", "text": "x" }),
             json!({ "op": "trim", "path": "/a", "count": 3 }),
             json!({ "op": "trim", "path": "/s", "count": 1 }),
-            json!({ "op": "trim", "path": "/s", "count": 4 }),
+            json!({ "op": "trim", "path": "/s", "count": 3 }),
             json!({ "op": "set", "path": "a", "value": 1 }),
             json!({ "op": "set", "path": "/~2", "value": 1 }),
         ] {
@@ -316,7 +305,7 @@ mod tests {
         assert_eq!(document, json!({ "a": [1, 2], "s": "😀x", "n": 1 }));
 
         let op: Op =
-            serde_json::from_value(json!({ "op": "trim", "path": "/s", "count": 2 })).unwrap();
+            serde_json::from_value(json!({ "op": "trim", "path": "/s", "count": 4 })).unwrap();
         apply(&mut document, &op).unwrap();
         let op: Op = serde_json::from_value(json!({ "op": "remove", "path": "/a/0" })).unwrap();
         apply(&mut document, &op).unwrap();

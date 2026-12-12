@@ -1,17 +1,13 @@
-import { child, get, tokens, type Json } from "@branchsync/client";
+import { child, get, tokens, trim, type Json } from "@branchsync/client";
 import type { Op } from "./protocol";
 
 export class PatchError extends Error {
   override name = "PatchError";
 }
 
-/** Legacy pointers treat a bare '~' literally. */
-export function tokensOf(path: string): string[] {
-  return tokens(path.replace(/~(?![01])/g, "~0"));
-}
+export const tokensOf = tokens;
 
-// /api/v2 counts terminal output in UTF-16 units, not UTF-8 bytes. Array
-// edits also keep the identities of unchanged items for the replica's hashes.
+// Keep unchanged array items by identity for the replica's hash cache.
 function change(value: unknown, op: Op): unknown {
   switch (op.op) {
     case "set":
@@ -19,7 +15,8 @@ function change(value: unknown, op: Op): unknown {
     case "remove":
       throw new PatchError("cannot remove the root");
     case "trim":
-      if (typeof value !== "string" && !Array.isArray(value)) throw new PatchError("trim needs a string or an array");
+      if (typeof value === "string") return trim(value, op.count);
+      if (!Array.isArray(value)) throw new PatchError("trim needs a string or an array");
       if (!Number.isInteger(op.count) || op.count < 0 || op.count > value.length) {
         throw new PatchError(`cannot trim ${op.count} of ${value.length}`);
       }
@@ -30,7 +27,6 @@ function change(value: unknown, op: Op): unknown {
         return [...value, ...op.values];
       }
       if (typeof value !== "string" || typeof op.text !== "string") throw new PatchError("append of text needs a string");
-      // An append can complete a surrogate pair split across two updates.
       return value + op.text;
     default:
       throw new PatchError("unknown op");

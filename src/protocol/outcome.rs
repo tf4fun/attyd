@@ -1,4 +1,4 @@
-//! What became of a write whose answer was lost (docs/protocol-r4-design.md §9.3).
+//! What became of a write whose answer was lost (docs/protocol.md).
 //!
 //! A request `(x, e)` is operation ID `x` written with `expect = e` to a target `W`, while the
 //! client held instance `i` and `W` at path version `t`. The rule reads only what the tree
@@ -118,7 +118,7 @@ pub(crate) fn state_of(tree: &super::tree::Tree, target: &str) -> Option<TargetS
     })
 }
 
-/// The body of `GET /api/v2/targets/{target}/ops/{id}`: the outcome of `request` against the tree,
+/// The body of `GET /bs/v1/targets/{target}/ops/{id}`: the outcome of `request` against the tree,
 /// an admitted one with its record. A session the bridge does not hold is one released since the
 /// client held it; `None` for a target that does not exist.
 pub(crate) fn resolve(tree: &super::tree::Tree, target: &str, request: &Request) -> Option<serde_json::Value> {

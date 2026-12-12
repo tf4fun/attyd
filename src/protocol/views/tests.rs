@@ -57,6 +57,39 @@ impl World {
 
 const LATEST: &str = "/views/s/output/latest";
 
+#[test]
+fn device_leaves_are_on_demand_and_bounded_even_with_json_escapes() {
+    let mut world = World::new();
+    let status = "/views/s/device/status";
+    let output = "/views/s/device/output";
+    let text_tail = "😀日".repeat(4000);
+    world.update(text("agent_message_chunk", "a", &text_tail));
+    world.update(json!({"sessionUpdate":"tool_call","toolCallId":"t","status":"in_progress","title":"\0".repeat(5000)}));
+    world.commit().unwrap();
+    assert!(world.tree.get(status).is_none());
+    world.wanted.extend([View::of(status).unwrap(), View::of(output).unwrap()]);
+    world.commit().unwrap();
+    let value = world.view(status);
+    assert_eq!(value["agentPhase"], "ready");
+    assert_eq!(value["op"]["stopReason"], "completed");
+    assert_eq!(value["pendingInteractions"], 0);
+    assert!(!value["activeToolTitle"].as_str().unwrap().is_empty());
+    assert!(serde_json::to_vec(&value).unwrap().len() <= 1024);
+    assert!(serde_json::to_vec(&world.view(output)).unwrap().len() <= 8192);
+    let held = world.tree.get(output).unwrap().to_value_windowed(128);
+    assert_eq!(held["truncated"], true);
+    let tail = held["text"]["text"].as_str().unwrap();
+    assert!(text_tail.ends_with(tail));
+    assert!((128..128 + branchsync_core::L).contains(&tail.len()));
+    assert!(serde_json::to_vec(&held).unwrap().len() <= 8192);
+    let before = world.view("/global/sessions/s")["activityRev"].clone();
+    world.update(text("user_message_chunk", "q", "next"));
+    world.update(text("agent_message_chunk", "b", &"\0".repeat(5000)));
+    world.commit().unwrap();
+    assert_ne!(world.view("/global/sessions/s")["activityRev"], before);
+    assert!(serde_json::to_vec(&world.view(output)).unwrap().len() <= 8192);
+}
+
 fn latest() -> View {
     View::Latest { session: "s".into() }
 }
@@ -236,6 +269,9 @@ fn every_node_of_the_tree_is_of_the_kind_the_shape_names() {
     world.commit().unwrap();
     let h = world.history_rev();
     world.wanted.insert(latest());
+    for name in ["status", "interaction", "output"] {
+        world.wanted.insert(View::Device { session: "s".into(), name });
+    }
     world.wanted.insert(View::Output { session: "s".into(), instance: "I".into(), history_rev: h, start: 2 });
     world.wanted.insert(View::Turn { session: "s".into(), instance: "I".into(), history_rev: h, start: 2 });
     world.commit().unwrap();
@@ -266,6 +302,7 @@ fn every_node_of_the_tree_is_of_the_kind_the_shape_names() {
     for pattern in [
         "/global", "/global/op", "/global/ops/*", "/global/terminals/*", "/catalog", "/sessions/*", "/sessions/*/entries/*",
         "/sessions/*/turns/*", "/sessions/*/controls", "/views/*/output/latest",
+        "/views/*/device/status", "/views/*/device/interaction", "/views/*/device/output",
         "/views/*/history/*/*/output/*", "/views/*/history/*/*/turn/*/entries/*",
     ] {
         assert!(seen.contains(pattern), "{pattern} was not produced: {seen:?}");

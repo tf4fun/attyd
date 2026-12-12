@@ -1,4 +1,4 @@
-// Which answers of a client's requests may be installed (docs/protocol-r4-design.md §7.3).
+// Which answers of a client's requests may be installed (docs/protocol.md).
 //
 // Within an instance, versions are ordered: the result of a `GET` of a path the client does not
 // follow is installed only if its path version is newer than what the client holds there; a

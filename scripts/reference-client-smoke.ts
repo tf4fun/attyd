@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { segment } from "@branchsync/client";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
@@ -8,7 +9,7 @@ import { ReferenceClient } from "./reference-client.js";
 import { entriesOf, promptsOf, replyText, sessionLive, sessionScope, SmokeClient } from "./protocol-smoke-client.js";
 import { startRustTestServer } from "./rust-test-server.js";
 
-// Scenarios S1 to S5 of docs/protocol-r4-design.md §10, from a client that is not the page: a small
+// Scenarios S1 to S5 of docs/protocol.md, from a client that is not the page: a small
 // device that follows the latest output of a session as a window and the head of its operation,
 // beside the page's own client (the desktop) following the whole session. Fixtures report;
 // the assertions live here.
@@ -55,6 +56,7 @@ try {
   const complete = await stream.until(() => (stream.output?.text.length === FLOW_BYTES ? stream.version : undefined), "the whole output");
   await stream.until(() => (stream.op?.id === turn && stream.op.status !== "running" ? true : undefined), "the turn to end");
   assert.equal(stream.op?.status, "completed");
+  assert.equal(stream.op?.stopReason, "end_turn");
   // A checkpoint confirms what the device holds, hashed over the window from its 32-byte state.
   await stream.until(() => (stream.verified !== undefined && stream.verified === stream.version ? true : undefined), "a checkpoint");
   const held = stream.output!;
@@ -69,9 +71,7 @@ try {
   const textPath = `${stream.outputPath}/text`;
   assert.ok(held.text.offset > 0 && held.text.offset % SEGMENT_LENGTH === 0, `the window starts at ${held.text.offset}`);
   for (let index = 0; index < held.text.offset / SEGMENT_LENGTH; index++) {
-    const response = await fetch(`${origin}/api/v2/nodes${textPath}/segments/${index}?at=${complete}`);
-    assert.equal(response.status, 200, `segment ${index}: ${await response.clone().text()}`);
-    const read = await response.json() as { before: string; segment: string };
+    const read = await segment(`${origin}/bs/v1`, textPath, index, stream.instance!, complete);
     assert.equal(read.before, state.toString("base64url"), `the chain before segment ${index}`);
     state = createHash("sha256").update(state).update(read.segment, "utf8").digest();
   }
@@ -126,9 +126,7 @@ try {
   let prefixState = Buffer.alloc(32);
   let offset = 0;
   for (let index = 0; offset < prefix.offset; index += 1) {
-    const response = await fetch(`${origin}/api/v2/nodes${textPath}/segments/${index}?at=${prefixVersion}`);
-    assert.equal(response.status, 200, `streaming segment ${index}: ${await response.clone().text()}`);
-    const read = await response.json() as { before: string; segment: string };
+    const read = await segment(`${origin}/bs/v1`, textPath, index, stream.instance!, prefixVersion);
     assert.equal(read.before, prefixState.toString("base64url"));
     prefixState = createHash("sha256").update(prefixState).update(read.segment, "utf8").digest();
     offset += Buffer.byteLength(read.segment);
@@ -172,7 +170,7 @@ try {
   assert.equal((lost.body as { error: { code: string } }).error.code, "stale");
   await stream.until(() => (stream.op?.id === (won.body as { op: string }).op && stream.op.status !== "running" ? true : undefined), "the winner to end");
   const query = new URLSearchParams({ expect: lost.expect, instance: stream.instance!, at: String(at) });
-  const outcome = await (await fetch(`${origin}/api/v2/targets/sessions/${encodeURIComponent(sessionId)}/ops/${lost.id}?${query}`)).json();
+  const outcome = await (await fetch(`${origin}/bs/v1/targets/sessions/${encodeURIComponent(sessionId)}/ops/${lost.id}?${query}`)).json();
   assert.equal((outcome as { outcome: string }).outcome, "superseded", JSON.stringify(outcome));
 
   // S5. An interaction is answered at most once; a cancel acts on the running prompt.

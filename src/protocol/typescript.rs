@@ -63,7 +63,11 @@ fn declarations(cfg: &Config) -> Vec<String> {
         AgentTransport,
         McpServerSummary,
         McpServerKind,
-        SessionSummary,
+        tree_doc::SessionSummary,
+        tree_doc::OpHead,
+        tree_doc::ErrorSummary,
+        tree_stream::wire::End,
+        tree_stream::wire::EndReason,
         OperationSummary,
         PendingCounts,
         End,
@@ -100,7 +104,7 @@ fn render() -> String {
     let cfg = Config::new().with_large_int("number");
     let mut output = String::from(
         "// Generated from src/protocol by `npm run protocol:types`. Do not edit.\n\
-         // Protocol v2: docs/protocol.md.\n\n",
+         // BranchSync v1: docs/protocol.md.\n\n",
     );
     output.push_str("import type {\n");
     for name in ACP_TYPES {
@@ -109,8 +113,10 @@ fn render() -> String {
     output.push_str("} from \"@agentclientprotocol/sdk\";\n");
     for declaration in declarations(&cfg) {
         output.push_str("\nexport ");
-        output.push_str(&declaration);
-        output.push('\n');
+        for line in declaration.lines() {
+            output.push_str(line.trim_end());
+            output.push('\n');
+        }
     }
     output
 }

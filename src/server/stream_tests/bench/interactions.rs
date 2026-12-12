@@ -108,6 +108,18 @@ async fn interactions_of_create_fork_set_config_and_list_are_answered_in_their_s
     let live = session.live("session/s");
     let fork = live["op"]["id"].clone();
     let interaction = interaction_for(&live, "fork-tool");
+    let (status, poll) = bench.get(
+        "/bs/v1/read?follow=/views/s/device/status&follow=/views/s/device/interaction",
+    ).await;
+    assert_eq!(status, StatusCode::OK, "{poll}");
+    let device = &poll["results"][0]["snapshot"]["node"]["v"];
+    assert_eq!(device["pendingInteractions"], 1);
+    assert_eq!(device["op"]["id"], fork);
+    let question = &poll["results"][1]["snapshot"]["node"]["v"];
+    assert_eq!(question["interactionId"], interaction);
+    assert_eq!(question["kind"], "permission");
+    assert!(question.get("request").is_none());
+    assert!(question["options"][0]["optionId"].is_string());
     assert_eq!(
         live["interactions"][&interaction]["kind"],
         "permission"

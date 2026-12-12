@@ -1,8 +1,8 @@
 // @vitest-environment happy-dom
 
 // The workspace, read side, against a fake stream: its connection lifecycle and what the page shows
-// of the documents (docs/protocol-r4-design.md §4). The cases write the documents of the scopes;
-// `TreeBridge` publishes each change as the event of the revision 4 tree a stream would carry, with
+// of the documents (docs/protocol.md). The cases write the documents of the scopes;
+// `TreeBridge` publishes each change as the event of the BranchSync v1 tree a stream would carry, with
 // the hash the bridge would state, because the replica installs nothing it cannot confirm.
 import { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -69,7 +69,7 @@ async function emit(event: StreamEvent, source = current()): Promise<void> {
       ? [bridge.ops(event.scope, event.ops)]
       : event.end.reason === "load_failed" && event.end.error !== undefined && event.scope.startsWith("session/")
         ? bridge.loadFailed(event.scope.slice("session/".length), event.end.error)
-        : [bridge.end(event.scope, event.end)];
+        : [bridge.end(event.scope, { ...event.end, final: false })];
   for (const tree of events) await act(async () => source.onmessage?.({ data: JSON.stringify(tree) }));
   await settle();
 }
@@ -122,7 +122,7 @@ const user = (value: string): Entry => ({ kind: "message", role: "user", chunks:
 const reply = (value: string): Entry => ({ kind: "message", role: "agent", chunks: [{ content: text(value) }] });
 
 const held = {
-  s1: { sessionId: "s1", cwd: "/w", title: "One", op: { kind: "open", status: "completed" }, pending: { interactions: 0, urlFlows: 0 } },
+  s1: { sessionId: "s1", cwd: "/w", title: "One", activityRev: 1, op: { kind: "open", status: "completed" }, pending: { interactions: 0, urlFlows: 0 } },
 };
 
 /** A snapshot of `scope`: its document. */
@@ -204,7 +204,7 @@ describe("workspace, read side", () => {
   it("follows global and catalog on the stream and shows the Agent", async () => {
     await mount("/");
     const source = current();
-    expect(new URL(source.url, "http://test").pathname).toBe("/api/v2/stream");
+    expect(new URL(source.url, "http://test").pathname).toBe("/bs/v1/stream");
     expect(source.scopes).toEqual(["global", "catalog"]);
     expect(hook.state.phase).toBe("starting");
     await emit(globalSnapshot());
@@ -221,7 +221,7 @@ describe("workspace, read side", () => {
     expect(hook.state.phase).toBe("stopped");
     respond = () => ({ status: 204 });
     await act(async () => hook.reconnect());
-    expect(posts.map(({ url }) => url)).toEqual(["/api/v2/targets/global/actions/restart"]);
+    expect(posts.map(({ url }) => url)).toEqual(["/bs/v1/targets/global/actions/restart"]);
     expect(posts[0].body).toEqual({});
   });
 
@@ -451,7 +451,7 @@ describe("workspace, read side", () => {
     await act(async () => hook.prompt([text("hi")]));
     await settle();
     expect(posts).toHaveLength(1);
-    expect(posts[0].url).toBe("/api/v2/targets/sessions/s1/ops");
+    expect(posts[0].url).toBe("/bs/v1/targets/sessions/s1/ops");
     expect(posts[0].body).toMatchObject({ expect: "o1", kind: "prompt", args: { prompt: [text("hi")] } });
     expect(posts[0].body.id).toMatch(/^[A-Za-z0-9_-]{22}$/u);
     expect(hook.state.queue).toEqual([]);
@@ -624,7 +624,7 @@ describe("workspace, read side", () => {
     it(`settles a lost ${kind} response from an admitted terminal record while its stream still lags`, async () => {
       respond = () => LOST;
       const target = kind === "create" ? "global" : "sessions/s1";
-      read = (url) => url.startsWith(`/api/v2/targets/${target}/ops/`) ? {
+      read = (url) => url.startsWith(`/bs/v1/targets/${target}/ops/`) ? {
         status: 200,
         body: { outcome: "admitted", record: {
           id: posts[0].body.id, after: posts[0].body.expect, kind, rev: 10,
@@ -647,7 +647,7 @@ describe("workspace, read side", () => {
       let admission!: ReturnType<TreeBridge["snapshot"]>;
       let record!: RecordedOperation;
       read = (url) => {
-        if (!url.startsWith(`/api/v2/targets/${target}/ops/`)) return undefined;
+        if (!url.startsWith(`/bs/v1/targets/${target}/ops/`)) return undefined;
         const running = { id: posts[0].body.id!, after: posts[0].body.expect, kind, status: "running" };
         admission = bridge.snapshot(scope, creationBody(kind, running, []));
         const completed = { ...running, status: "completed" };
@@ -709,7 +709,7 @@ describe("workspace, read side", () => {
   it("keeps admission learned after a lost response when the fork source is later released", async () => {
     respond = () => LOST;
     read = (url) => {
-      if (!url.startsWith("/api/v2/targets/sessions/s1/ops/")) return undefined;
+      if (!url.startsWith("/bs/v1/targets/sessions/s1/ops/")) return undefined;
       const running = { id: posts[0].body.id!, after: posts[0].body.expect, kind: "fork", status: "running" };
       const rev = bridge.snapshot("session/s1", creationBody("fork", running, [])).rev;
       return { status: 200, body: { outcome: "admitted", record: { ...running, rev } } };
@@ -834,7 +834,7 @@ describe("workspace, read side", () => {
     await settle();
     expect(accepted).toBe(true);
     expect(posts).toHaveLength(1);
-    expect(posts[0].url).toBe("/api/v2/targets/global/ops");
+    expect(posts[0].url).toBe("/bs/v1/targets/global/ops");
     expect(posts[0].body).toMatchObject({ expect: "g0", kind: "create", args: { cwd: "/proj" } });
     expect(hook.state.sessionTransition).toEqual({ kind: "new", requestId: "transition:new" });
     const id = posts[0].body.id!;
@@ -932,7 +932,7 @@ describe("workspace, read side", () => {
   it("settles a create whose answer was lost from the bridge's document, not from a replica that lags", async () => {
     respond = () => LOST;
     read = (url) => {
-      if (!url.startsWith("/api/v2/targets/global/ops/")) return undefined;
+      if (!url.startsWith("/bs/v1/targets/global/ops/")) return undefined;
       const running = { id: posts[0].body.id, after: "g0", kind: "create", status: "running" };
       // Admission was committed, but its stream event has not reached this page.
       const rev = bridge.snapshot("global", { live: globalLive({ op: op("global", running) }) }).rev;
@@ -953,7 +953,7 @@ describe("workspace, read side", () => {
     await shownSession();
     await act(async () => hook.forkSession());
     await settle();
-    expect(posts[0].url).toBe("/api/v2/targets/sessions/s1/ops");
+    expect(posts[0].url).toBe("/bs/v1/targets/sessions/s1/ops");
     expect(posts[0].body).toMatchObject({ expect: "o1", kind: "fork", args: {} });
     expect(hook.state.sessionTransition).toEqual({ kind: "fork", requestId: "transition:fork" });
     const id = posts[0].body.id!;
@@ -1011,8 +1011,8 @@ describe("workspace, read side", () => {
     await act(async () => hook.resizeAuthTerminal("L", 100, 30));
     await settle();
     expect(posts.map((post) => [post.url, post.body])).toEqual([
-      ["/api/v2/targets/global/resources/L/input", { data: "x" }],
-      ["/api/v2/targets/global/resources/L/resize", { cols: 100, rows: 30 }],
+      ["/bs/v1/targets/global/resources/L/input", { data: "x" }],
+      ["/bs/v1/targets/global/resources/L/resize", { cols: 100, rows: 30 }],
     ]);
     respond = (post) => ({ status: 202, body: { op: post.body.expect } });
     await act(async () => hook.cancelAuthTerminal("L"));
@@ -1021,7 +1021,7 @@ describe("workspace, read side", () => {
     respond = () => ({ status: 204 });
     await act(async () => hook.dismissAuthTerminal("L"));
     await settle();
-    expect(posts[3].url).toBe("/api/v2/targets/global/resources/L/dismiss");
+    expect(posts[3].url).toBe("/bs/v1/targets/global/resources/L/dismiss");
   });
 
   // -- interactions, controls and URL flows -------------------------------------------------
@@ -1045,7 +1045,7 @@ describe("workspace, read side", () => {
     await act(async () => hook.respondPermission("A", allow));
     await settle();
     expect(posts.map((post) => [post.url, post.body])).toEqual([
-      ["/api/v2/targets/sessions/s1/resources/A/answer", { outcome: allow }],
+      ["/bs/v1/targets/sessions/s1/resources/A/answer", { outcome: allow }],
     ]);
     // Sent, awaiting the document; B is untouched.
     const [a, b] = hook.state.permissions;
@@ -1104,7 +1104,7 @@ describe("workspace, read side", () => {
     await act(async () => hook.respondElicitation("E", { action: "accept", content: {} }));
     await settle();
     expect(posts.map((post) => [post.url, post.body])).toEqual([
-      ["/api/v2/targets/global/resources/E/answer", { response: { action: "accept", content: {} } }],
+      ["/bs/v1/targets/global/resources/E/answer", { response: { action: "accept", content: {} } }],
     ]);
   });
 
@@ -1120,8 +1120,8 @@ describe("workspace, read side", () => {
     await act(async () => hook.dismissExternalFlow("nope"));
     await settle();
     expect(posts.map((post) => post.url)).toEqual([
-      "/api/v2/targets/sessions/s1/resources/S/dismiss",
-      "/api/v2/targets/global/resources/G/dismiss",
+      "/bs/v1/targets/sessions/s1/resources/S/dismiss",
+      "/bs/v1/targets/global/resources/G/dismiss",
     ]);
   });
 
@@ -1132,7 +1132,7 @@ describe("workspace, read side", () => {
     await act(async () => hook.setMode("plan"));
     await settle();
     expect(posts.map((post) => [post.url, post.body])).toEqual([
-      ["/api/v2/targets/sessions/s1/actions/set_mode", { modeId: "plan" }],
+      ["/bs/v1/targets/sessions/s1/actions/set_mode", { modeId: "plan" }],
     ]);
     expect(hook.state.pendingSessionControl).toMatchObject({ sessionId: "s1", kind: "mode" });
     expect(hook.state.running).toBe(true);
@@ -1228,7 +1228,7 @@ describe("workspace, read side", () => {
     await emit(globalSnapshot(listable()));
     await emit(catalogSnapshot());
     expect(lists().map((post) => [post.url, post.body.expect, post.body.args])).toEqual([
-      ["/api/v2/targets/catalog/ops", "c0", {}],
+      ["/bs/v1/targets/catalog/ops", "c0", {}],
     ]);
     // Nothing is sent again against the same op, however often the page is told.
     await emit({ scope: "global", rev: 1, ops: [{ op: "set", path: "/live/agent/error", value: null }] } as StreamEvent);

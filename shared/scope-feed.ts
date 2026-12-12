@@ -1,10 +1,11 @@
 // The documents of the scopes `global`, `catalog` and `session/<id>` as the page reads them,
-// assembled from the paths of the revision 4 tree it follows (docs/protocol-r4-design.md §4.2):
+// assembled from the paths of the BranchSync v1 tree it follows (docs/protocol.md):
 // the operation is its head and its detail put together again, a session's entries, prompts and
 // turns are the lists the bridge publishes. The page reads these documents and nothing of the
 // stream; what makes them is `TreeFeedClient`.
 
-import type { End, ProtocolError } from "./protocol";
+import { child } from "@branchsync/client";
+import type { ScopeEnd as End, ProtocolError } from "./protocol";
 import type { FeedStatus, TreeFeedClient } from "./tree-feed";
 import type { TreeEnd } from "./tree-replica";
 import { isOpRecord, type OpRecord } from "./outcome";
@@ -35,14 +36,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function escape(key: string): string {
-  return key.replace(/~/g, "~0").replace(/\//g, "~1");
-}
-
 /** The tree path of a scope. */
 export function pathOf(scope: string): string {
   if (scope === "global" || scope === "catalog") return `/${scope}`;
-  if (scope.startsWith("session/")) return `/sessions/${escape(scope.slice("session/".length))}`;
+  if (scope.startsWith("session/")) return child("/sessions", scope.slice("session/".length));
   throw new TypeError(`no scope ${JSON.stringify(scope)}`);
 }
 
@@ -186,7 +183,7 @@ export class ScopeFeed {
   }
 }
 
-/** The reasons revision 3's ends had; the tree adds two for fixed views, which a page does not follow. */
+/** A page follows scopes, so it never receives fixed-view ends. */
 function reasonOf(end: TreeEnd): End["reason"] {
   return end.reason === "deleted" || end.reason === "closed" ? end.reason : "load_failed";
 }

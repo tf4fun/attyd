@@ -28,10 +28,10 @@
 
 | 技术主题 | 历史原文 | 当前归属 |
 | --- | --- | --- |
-| 实验协议修订 2（turn 日志、哈希链、挂起响应） | [protocol.md](https://github.com/tf4fun/attyd/blob/7ceca793d0733b0c3ac62d3bcfba4b31e2c119f5/docs/protocol.md)、[client-api-redesign.md](https://github.com/tf4fun/attyd/blob/7ceca793d0733b0c3ac62d3bcfba4b31e2c119f5/docs/client-api-redesign.md) | [简易 Agent 交互协议](protocol.md)（修订 4）、[bridge 内存模型](bridge-memory-model.md) |
-| 实验协议修订 3（按 scope 的文档、`epoch` + `rev`、整文档 digest） | [protocol.md](https://github.com/tf4fun/attyd/blob/33c4347/docs/protocol.md) | [简易 Agent 交互协议](protocol.md)（修订 4）、[修订 4 设计](protocol-r4-design.md) |
+| 实验协议修订 2（turn 日志、哈希链、挂起响应） | [protocol.md](https://github.com/tf4fun/attyd/blob/7ceca793d0733b0c3ac62d3bcfba4b31e2c119f5/docs/protocol.md)、[client-api-redesign.md](https://github.com/tf4fun/attyd/blob/7ceca793d0733b0c3ac62d3bcfba4b31e2c119f5/docs/client-api-redesign.md) | [简易 Agent 交互协议](protocol.md)（BranchSync v1）、[bridge 内存模型](bridge-memory-model.md) |
+| 实验协议修订 3（按 scope 的文档、`epoch` + `rev`、整文档 digest） | [protocol.md](https://github.com/tf4fun/attyd/blob/33c4347/docs/protocol.md) | [简易 Agent 交互协议](protocol.md)（BranchSync v1） |
 | 实验协议修订 1 与修订 2 的原始规范及对照 | [protocol.md](https://github.com/tf4fun/attyd/blob/991b0532f8f2cc321f2955a1f250e283beac1ddb/docs/protocol.md) | [简易 Agent 交互协议](protocol.md)、[忠实性缺陷](acp-fidelity-audit.md#2-defects) |
-| 客户端协议原始提案、推导与验收 | [client-api-redesign.md](https://github.com/tf4fun/attyd/blob/991b0532f8f2cc321f2955a1f250e283beac1ddb/docs/client-api-redesign.md) | [设计取舍](client-api-redesign.md)、[编号验收](protocol-acceptance.md) |
+| 客户端协议原始提案、推导与验收 | [client-api-redesign.md](https://github.com/tf4fun/attyd/blob/991b0532f8f2cc321f2955a1f250e283beac1ddb/docs/client-api-redesign.md) | [设计取舍](protocol.md)、[编号验收](protocol-acceptance.md) |
 | 实验协议旧实现与迁移步骤 1–9 | [state-sync.md](https://github.com/tf4fun/attyd/blob/991b0532f8f2cc321f2955a1f250e283beac1ddb/docs/state-sync.md) | [当前实现与迁移](state-sync.md) |
 | 旧发布日志与投影的正文保留诊断 | [runtime-memory-retention.md](https://github.com/tf4fun/attyd/blob/991b0532f8f2cc321f2955a1f250e283beac1ddb/docs/runtime-memory-retention.md) | [实现计划](state-sync.md#71-design)、[内存测试入口](testing.md#test-layers) |
 | 旧内存保留验收记录 | [runtime-memory-retention-tests.md](https://github.com/tf4fun/attyd/blob/991b0532f8f2cc321f2955a1f250e283beac1ddb/docs/runtime-memory-retention-tests.md) | [测试方法](bridge-state-machine-tdd.md)、[内存测试入口](testing.md#test-layers) |

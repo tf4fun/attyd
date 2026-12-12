@@ -126,7 +126,7 @@ impl Feed {
     /// `subscribe_tree`; a read (`linger`) keeps the views it asks for.
     pub(crate) fn subscribe_tree_at(&mut self, query: &StreamQuery, linger: bool) -> SubscriptionId {
         self.materialize_views(query, linger, Instant::now());
-        self.add_subscriber(TreeSubscriber::new(query, &self.tree))
+        self.add_subscriber(TreeSubscriber::initial(query, &self.tree, linger))
     }
 
     fn add_subscriber(&mut self, subscriber: TreeSubscriber) -> SubscriptionId {
@@ -342,6 +342,7 @@ fn tree_end(end: &End) -> TreeEnd {
             EndReason::LoadFailed => TreeEndReason::LoadFailed,
         },
         error: end.error.as_ref().map(ErrorSummary::of),
+        r#final: false,
     }
 }
 
@@ -504,6 +505,7 @@ pub(crate) struct TreeSubscription(Arc<SubscriptionGuard>);
 impl TreeSubscription {
     /// The next event to write, as JSON; waits when none is queued, and is `None` once the feed
     /// is closed and the queue is drained.
+    #[cfg(test)]
     pub(crate) async fn next_json(&self) -> Option<String> {
         self.next_event().await.map(|event| serde_json::to_string(&event).expect("an event serializes"))
     }
@@ -518,7 +520,7 @@ impl TreeSubscription {
         self.0.handle.feed().next_tree(self.0.id)
     }
 
-    async fn next_event(&self) -> Option<TreeEvent> {
+    pub(crate) async fn next_event(&self) -> Option<TreeEvent> {
         let handle = &self.0.handle;
         loop {
             // Register before checking the queue so a concurrent commit cannot be missed.

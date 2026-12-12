@@ -2,7 +2,7 @@
 
 `tests/browser/protocol-ui.pw.ts` and its harness `tests/browser/protocol-harness.ts` drove the real server
 through a barrier proxy that held, lost and injected events of the revision 2 stream. The app runs on revision 3
-(`/api/v2/stream`) now, whose events are snapshots, ops and checkpoints, so those files were removed in the change
+(`/bs/v1/stream`) now, whose events are snapshots, ops and checkpoints, so those files were removed in the change
 that switched the app; they are in git history at `bcf9bce`.
 
 A barrier proxy is a way to produce a client's failure conditions, not a behavior: what each retired case asserts is

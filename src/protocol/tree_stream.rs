@@ -1,4 +1,4 @@
-//! The revision 4 stream (docs/protocol-r4-design.md §6): path subscriptions over the state
+//! The revision 4 stream (docs/protocol.md): path subscriptions over the state
 //! tree, shared by full frontends and clients that follow only selected paths.
 
 pub(crate) mod params;

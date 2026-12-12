@@ -1,4 +1,4 @@
-// What became of a write whose answer was lost (docs/protocol-r4-design.md §9.3), the client
+// What became of a write whose answer was lost (docs/protocol.md), the client
 // half of src/protocol/outcome.rs. Both replay tests/fixtures/protocol-r4-outcome-vectors.json.
 //
 // A request `(x, e)` is operation ID `x` written with `expect = e` to a target, while the client

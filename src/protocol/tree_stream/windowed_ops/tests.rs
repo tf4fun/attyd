@@ -131,7 +131,7 @@ fn the_decision_depends_on_the_appended_bytes_alone() {
 }
 
 #[test]
-fn multibyte_text_trims_in_utf16_units_and_the_client_keeps_equal_windows() {
+fn multibyte_text_trims_in_utf8_bytes_and_the_client_keeps_equal_windows() {
     let mut steps = vec![vec![String::new()]];
     let mut text = String::new();
     for n in 0..30 {

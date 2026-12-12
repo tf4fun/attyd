@@ -10,7 +10,7 @@ const PROMPT_ID: &str = "Zm9yLXRoZS1jbGllbnQtMQ";
 /// Read the native node so assertions include the bounded operation records (`ops`), which
 /// the compatibility document intentionally does not expose. No SSE observer is needed.
 async fn session(bench: &Bench) -> Value {
-    let (status, body) = bench.get("/api/v2/nodes/sessions/s").await;
+    let (status, body) = bench.get("/bs/v1/nodes/sessions/s").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let event: Event = serde_json::from_value(json!({
         "instance": body["instance"], "rev": body["rev"], "changes": [body["change"]],
@@ -42,7 +42,7 @@ fn close(bench: &Bench) -> JoinHandle<(StatusCode, Value)> {
             send(
                 address,
                 Method::POST,
-                "/api/v2/targets/sessions/s/actions/close",
+                "/bs/v1/targets/sessions/s/actions/close",
                 Some(json!({})),
             )
             .await,

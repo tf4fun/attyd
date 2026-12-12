@@ -1,5 +1,5 @@
-//! The bench of the operation tests: writes through `POST /api/v2/targets/{target}/ops` and the
-//! actions, reads through `GET /api/v2/nodes/{path}`, and watches of `GET /api/v2/stream`
+//! The bench of the operation tests: writes through `POST /bs/v1/targets/{target}/ops` and the
+//! actions, reads through `GET /bs/v1/nodes/{path}`, and watches of `GET /bs/v1/stream`
 //! whose replicas are built from the events alone (protocol revision 4 §6–§9). The tests keep
 //! speaking of scopes and their documents: a scope is the node at its path, and a document is
 //! read back from it as it was once published.
@@ -50,7 +50,7 @@ fn target_of(scope: &str) -> String {
 
 /// The path of a scope's ops.
 fn ops_path(scope: &str) -> String {
-    format!("/api/v2/targets/{}/ops", target_of(scope))
+    format!("/bs/v1/targets/{}/ops", target_of(scope))
 }
 
 /// A test client chooses its identity before sending a new operation.
@@ -100,7 +100,7 @@ async fn body_of(response: Response<hyper::body::Incoming>) -> (StatusCode, Valu
 async fn read_scope(address: SocketAddr, scope: &str) -> (StatusCode, Value) {
     use crate::protocol::tree_stream::{client::Client, documents::{document, path_of}, wire::Event};
     let path = path_of(scope);
-    let url = format!("/api/v2/nodes{}", path.split('/').map(encoded).collect::<Vec<_>>().join("/"));
+    let url = format!("/bs/v1/nodes{}", path.split('/').map(encoded).collect::<Vec<_>>().join("/"));
     let response = send(address, Method::GET, &url, None).await;
     let status = response.status();
     let body = json_of(response).await;
@@ -143,16 +143,16 @@ fn follow_query(query: &str) -> (String, Vec<String>) {
     (out.join("&"), paths)
 }
 
-/// `GET /api/v2/stream?…` at `address`, applied to replicas.
+/// `GET /bs/v1/stream?…` at `address`, applied to replicas.
 async fn watch_at(address: SocketAddr, query: &str) -> Watch {
     let (query, paths) = follow_query(query);
-    let response = send(address, Method::GET, &format!("/api/v2/stream?{query}"), None).await;
+    let response = send(address, Method::GET, &format!("/bs/v1/stream?{query}"), None).await;
     assert_eq!(response.status(), StatusCode::OK, "{query}");
     let followed: Vec<&str> = paths.iter().map(String::as_str).collect();
     Watch {
         sse: Sse {
             body: Body::new(response.into_body()).into_data_stream(),
-            buffer: String::new(),
+            buffer: Vec::new(),
         },
         client: crate::protocol::tree_stream::client::Client::following(&followed),
         replicas: BTreeMap::new(),
@@ -223,7 +223,7 @@ impl Bench {
         body_of(response).await
     }
 
-    /// `POST /api/v2/targets/{target}/ops`.
+    /// `POST /bs/v1/targets/{target}/ops`.
     async fn op(&self, scope: &str, expect: &Value, kind: &str, args: Value) -> (StatusCode, Value) {
         self.call(
             Method::POST,
@@ -262,7 +262,7 @@ impl Bench {
         body: Value,
     ) -> JoinHandle<(StatusCode, Value)> {
         let address = self.address;
-        let path = format!("/api/v2/targets/sessions/{}/actions/{action}", encoded(session_id));
+        let path = format!("/bs/v1/targets/sessions/{}/actions/{action}", encoded(session_id));
         tokio::spawn(async move { body_of(send(address, Method::POST, &path, Some(body)).await).await })
     }
 
@@ -322,12 +322,12 @@ impl Bench {
         self.op(scope, op, "cancel", json!({})).await
     }
 
-    /// `POST /api/v2/targets/{target}/resources/{resourceId}/{action}`.
+    /// `POST /bs/v1/targets/{target}/resources/{resourceId}/{action}`.
     async fn act(&self, scope: &str, resource: &str, action: &str, body: Value) -> (StatusCode, Value) {
         self.call(
             Method::POST,
             &format!(
-                "/api/v2/targets/{}/resources/{}/{action}",
+                "/bs/v1/targets/{}/resources/{}/{action}",
                 target_of(scope),
                 encoded(resource)
             ),
@@ -362,7 +362,7 @@ impl Bench {
         self.op_of(scope).await["id"].clone()
     }
 
-    /// `GET /api/v2/stream?…`, applied to replicas.
+    /// `GET /bs/v1/stream?…`, applied to replicas.
     async fn watch(&self, query: &str) -> Watch {
         watch_at(self.address, query).await
     }

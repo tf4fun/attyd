@@ -115,8 +115,7 @@ fn text_append(path: &str, full: &str, appended: usize, bytes: usize, chain: &Te
         Op::Set { path: held("length"), value: Value::from(full.len() as u64) },
     ];
     if new_offset > old_offset {
-        let units: usize = full[old_offset..new_offset].chars().map(char::len_utf16).sum();
-        ops.push(Op::Trim { path: held("text"), count: units });
+        ops.push(Op::Trim { path: held("text"), count: new_offset - old_offset });
         ops.push(Op::Set { path: held("offset"), value: Value::from(new_offset as u64) });
         ops.push(Op::Set {
             path: held("before"),

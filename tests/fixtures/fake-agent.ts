@@ -285,7 +285,7 @@ const agent = acp
     if (failLoadAlways) {
       throw acp.RequestError.invalidParams(undefined, "Synthetic deterministic load failure");
     }
-    // A held session's v2 title comes from its notifications, not session/list.
+    // A held session's BranchSync v1 title comes from its notifications, not session/list.
     const title = params.sessionId === "saved-session" ? "Saved ACP session"
       : params.sessionId === "earlier-session" ? "Earlier Agent thread" : undefined;
     if (title != null) {
@@ -575,7 +575,7 @@ const agent = acp
     },
   )
   // `holdTurnEnd` lets a browser test inspect a turn's process before the turn
-  // ends; protocol v2 removes the process when the turn commits.
+  // ends; BranchSync v1 removes the process when the turn commits.
   .onRequest(acp.methods.agent.session.prompt, async (context) => holdTurnEnd(context.params, await (async ({ params, client, requestId }: typeof context) => {
     const promptText = params.prompt
       .filter((block) => block.type === "text")
@@ -1400,7 +1400,7 @@ const agent = acp
       await waitForStage("finish");
       return { stopReason: "end_turn" };
     }
-    if (promptText === "output-paging-flow") {
+    if (promptText === "output-paging-flow" || promptText === "device-window-flow") {
       const toolCallId = `paging-${requestId}-gate`;
       // Both barriers update this existing tool. Adding a tool between chunks would start a
       // different message entry, so it would not exercise paging one growing text position.
@@ -1417,6 +1417,13 @@ const agent = acp
         toolCall: { toolCallId, title: stage },
         options: [{ optionId: "continue", name: "Continue", kind: "allow_once" }],
       });
+      if (promptText === "device-window-flow") {
+        await chunk("🙂".repeat(1024));
+        const answer = await gate("Continue device output");
+        if (answer.outcome.outcome !== "selected" || answer.outcome.optionId !== "continue") throw new Error("permission denied");
+        await chunk("中".repeat(50));
+        return { stopReason: "end_turn" };
+      }
       await chunk("x");
       await chunk("é".repeat(524_288));
       await gate("Capture paging version");

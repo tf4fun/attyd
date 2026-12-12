@@ -1,4 +1,4 @@
-//! The views of a session (docs/protocol-r4-design.md §4.5): what a device follows instead of the
+//! The views of a session (docs/protocol.md): what a device follows instead of the
 //! whole history. They are read-only and derived from the tree a commit makes, and exist only
 //! while something follows or reads them.
 //!
@@ -16,9 +16,12 @@ use serde_json::{Map, Value, json};
 use super::hash::TextRule;
 use super::tree::{Node, Spec, Tree, escape, unescape};
 
+mod device;
+
 /// A view, and the session it is of.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum View {
+    Device { session: String, name: &'static str },
     /// `/views/<id>/output/latest`.
     Latest { session: String },
     /// `/views/<id>/history/<instance>/<historyRev>/output/<start>`.
@@ -30,7 +33,7 @@ pub(crate) enum View {
 impl View {
     pub(crate) fn session(&self) -> &str {
         match self {
-            Self::Latest { session } | Self::Output { session, .. } | Self::Turn { session, .. } => session,
+            Self::Device { session, .. } | Self::Latest { session } | Self::Output { session, .. } | Self::Turn { session, .. } => session,
         }
     }
 
@@ -40,6 +43,10 @@ impl View {
         let [session, rest @ ..] = tokens.as_slice() else { return None };
         let session = session.clone();
         match rest {
+            [device, name] if device == "device" => {
+                let name = ["status", "interaction", "output"].into_iter().find(|s| s == name)?;
+                Some(Self::Device { session, name })
+            }
             [output, latest, ..] if output.as_str() == "output" && latest.as_str() == "latest" => Some(Self::Latest { session }),
             [history, instance, revision, kind, start, ..] if history.as_str() == "history" => {
                 let (history_rev, start) = (revision.parse().ok()?, start.parse().ok()?);
@@ -57,6 +64,7 @@ impl View {
     /// The tokens of the view's path below `/views`.
     fn tokens(&self) -> Vec<String> {
         match self {
+            Self::Device { session, name } => vec![session.clone(), "device".into(), (*name).into()],
             Self::Latest { session } => vec![session.clone(), "output".into(), "latest".into()],
             Self::Output { session, instance, history_rev, start } => vec![
                 session.clone(), "history".into(), instance.clone(), history_rev.to_string(),
@@ -105,7 +113,7 @@ fn head(node: &Node) -> &Value {
 /// without, the path itself names the selection.
 pub(crate) fn gone(tree: &Tree, view: &View) -> Option<Gone> {
     let (session, instance, history_rev, start) = match view {
-        View::Latest { .. } => return None,
+        View::Latest { .. } | View::Device { .. } => return None,
         View::Output { session, instance, history_rev, start }
         | View::Turn { session, instance, history_rev, start } => (session, instance, *history_rev, *start),
     };
@@ -192,11 +200,11 @@ fn materialize(tree: &Tree, view: &View, cache: &mut ViewCache) -> Option<Spec> 
         return None;
     }
     let session = view.session();
-    let heads = turns(tree, session)?;
     match view {
-        View::Latest { .. } => Some(cached_output(tree, session, view, heads.last(), cache)),
+        View::Device { name, .. } => device::derive(tree, session, name),
+        View::Latest { .. } => Some(cached_output(tree, session, view, turns(tree, session)?.last(), cache)),
         View::Output { start, .. } | View::Turn { start, .. } => {
-            let turn = heads.iter().find(|turn| {
+            let turn = turns(tree, session)?.iter().find(|turn| {
                 turn.as_value().is_some_and(|(head, _)| head["start"].as_u64() == Some(*start as u64))
             })?;
             Some(match view {

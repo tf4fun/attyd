@@ -1,5 +1,5 @@
 {
- "comment": "Revision 4 hash vectors (docs/protocol-r4-design.md §4.6, §5), computed by an independent implementation (Python hashlib and its own canonical JSON). Both the Rust and the TypeScript hashes must reproduce them.",
+ "comment": "Revision 4 hash vectors (docs/protocol.md), computed by an independent implementation (Python hashlib and its own canonical JSON). Both the Rust and the TypeScript hashes must reproduce them.",
  "L": 4096,
  "text": [
   {

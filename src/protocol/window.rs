@@ -1,10 +1,10 @@
-//! Text windows (docs/protocol-r4-design.md §6.4): a client that follows a path with
+//! Text windows (docs/protocol.md): a client that follows a path with
 //! `window=<path>:<N>` holds each text position under it as the shortest run of whole trailing
 //! segments of at least `N` bytes, with what it needs to verify and continue the hash.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::Serialize;
+use branchsync_core::Window;
 
 #[cfg(test)]
 use serde_json::Value;
@@ -12,20 +12,6 @@ use serde_json::Value;
 use super::hash::{self, Hash, L};
 #[cfg(test)]
 use super::hash::{TextRule, ZERO};
-
-/// A text position held as a window.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct TextWindow {
-    /// UTF-8 bytes of the whole text.
-    pub length: u64,
-    /// Bytes before the window: a segment boundary.
-    pub offset: u64,
-    /// The chain state before the window's first segment: 32 bytes, unpadded base64url; all
-    /// zeros when `offset` is 0.
-    pub before: String,
-    /// The segments from `offset` to the end.
-    pub text: String,
-}
 
 /// The chain state as it goes on the wire.
 pub(crate) fn state_wire(state: &Hash) -> String {
@@ -45,20 +31,14 @@ pub(crate) fn state_before(text: &str, offset: usize) -> Hash {
     hash::segments(&text[..offset]).fold(ZERO, branchsync_core::chain)
 }
 
-impl From<branchsync_core::Window> for TextWindow {
-    fn from(held: branchsync_core::Window) -> Self {
-        Self { length: held.length as u64, offset: held.offset as u64, before: held.before, text: held.text }
-    }
-}
-
 #[cfg(test)]
-pub(crate) fn window(text: &str, bytes: usize) -> TextWindow {
-    branchsync_core::Window::new(text, bytes).into()
+pub(crate) fn window(text: &str, bytes: usize) -> Window {
+    branchsync_core::Window::new(text, bytes)
 }
 
 /// A window whose prefix chain was already computed by the published node.
-pub(crate) fn window_cached(text: &str, bytes: usize, chain: &hash::TextChain) -> TextWindow {
-    chain.window(text, bytes).into()
+pub(crate) fn window_cached(text: &str, bytes: usize, chain: &hash::TextChain) -> Window {
+    chain.window(text, bytes)
 }
 
 #[cfg(test)]

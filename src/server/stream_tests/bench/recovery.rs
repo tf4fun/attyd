@@ -114,7 +114,7 @@ async fn sign_in(address: SocketAddr) {
     let started = send(
         address,
         Method::POST,
-        "/api/v2/targets/global/ops",
+        "/bs/v1/targets/global/ops",
         Some(json!({
             "id": crate::protocol::op::operation_id(),
             "expect": expect,
@@ -138,7 +138,7 @@ async fn sign_in(address: SocketAddr) {
     let input = send(
         address,
         Method::POST,
-        &format!("/api/v2/targets/global/resources/{login}/input"),
+        &format!("/bs/v1/targets/global/resources/{login}/input"),
         Some(json!({"data": "open-sesame\r"})),
     )
     .await;
@@ -494,7 +494,7 @@ async fn review_shutdown_during_initialize_publishes_a_final_agent_before_closin
         .await
         .expect("shutdown must finish even when initialize is unanswered");
     // Observe the actual HTTP body ending, not a quiet timeout, keeping every queued event.
-    let mut delivered = std::mem::take(&mut stream.sse.buffer).into_bytes();
+    let mut delivered = std::mem::take(&mut stream.sse.buffer);
     tokio::time::timeout(WAIT, async {
         while let Some(chunk) = stream.sse.body.next().await {
             delivered.extend_from_slice(&chunk.unwrap());

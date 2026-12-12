@@ -1,5 +1,5 @@
 // Resolving a write whose answer was lost, from the log of the target it was written to
-// (docs/protocol-r4-design.md §9.3). The rows of the table themselves are checked in
+// (docs/protocol.md). The rows of the table themselves are checked in
 // protocol-r4-outcome.test.ts against the independent vectors.
 import { describe, expect, it } from "vitest";
 import type { TargetState } from "../shared/outcome";

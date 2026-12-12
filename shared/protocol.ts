@@ -1,5 +1,5 @@
 // Generated from src/protocol by `npm run protocol:types`. Do not edit.
-// Protocol v2: docs/protocol.md.
+// BranchSync v1: docs/protocol.md.
 
 import type {
   AvailableCommand,
@@ -15,12 +15,12 @@ import type {
   SessionMode,
 } from "@agentclientprotocol/sdk";
 
-export type SessionControls = { modes: SessionModes | null, 
+export type SessionControls = { modes: SessionModes | null,
 /**
  * `null`: never provided; `[]`: provided empty. Preferred over `modes`
  * whenever non-null.
  */
-configOptions: SessionConfigOption[] | null, commands: AvailableCommand[], info: SessionInfo, usage: SessionUsage | null, 
+configOptions: SessionConfigOption[] | null, commands: AvailableCommand[], info: SessionInfo, usage: SessionUsage | null,
 /**
  * The source metadata of the latest source that set each control (D12).
  */
@@ -34,11 +34,11 @@ export type SessionUsage = { used: number, size: number, cost: Cost | null, };
 
 export type ControlMeta = { modes?: ControlSource, configOptions?: ControlSource, commands?: ControlSource, info?: ControlSource, usage?: ControlSource, };
 
-export type ControlSource = { 
+export type ControlSource = {
 /**
  * The update's own `_meta` (for example `CurrentModeUpdate._meta`).
  */
-update?: unknown, 
+update?: unknown,
 /**
  * `SessionNotification._meta` of the notification that carried it.
  */
@@ -52,11 +52,11 @@ export type Block = AttachmentRef | Extract<ContentBlock, { type: "text" | "reso
 
 export type PromptBlock = AttachmentRef | ContentBlock;
 
-export type AttachmentRef = { type: "attachment", 
+export type AttachmentRef = { type: "attachment",
 /**
  * Lowercase hex SHA-256 of the block's canonical JSON.
  */
-id: string, block: AttachmentKind, mimeType?: string, 
+id: string, block: AttachmentKind, mimeType?: string,
 /**
  * A resource's URI.
  */
@@ -64,7 +64,7 @@ uri?: string, };
 
 export type AttachmentKind = "image" | "audio" | "resource";
 
-export type ProtocolError = { code: ErrorCode, message: string, 
+export type ProtocolError = { code: ErrorCode, message: string,
 /**
  * `agent_error`: the ACP error `{ code, message, data }`.
  */
@@ -76,19 +76,19 @@ export type OperationKind = "prompt" | "fork" | "create" | "delete" | "authentic
 
 export type OperationStatus = "running" | "completed" | "failed" | "cancelled";
 
-export type Operation = { 
+export type Operation = {
 /**
  * Random, never reused (protocol §6.5).
  */
-id: string, 
+id: string,
 /**
  * The scope it was written to: its issuing scope.
  */
-scope: string, 
+scope: string,
 /**
  * The operation it replaced in its issuing scope: the `expect` it was admitted with.
  */
-after: string | null, kind: OperationKind, status: OperationStatus, 
+after: string | null, kind: OperationKind, status: OperationStatus,
 /**
  * The write's `args` (a prompt as normalized `Block[]`), or the load's cwd.
  */
@@ -96,11 +96,11 @@ input: unknown, cancelRequested: boolean, result?: unknown, error?: ProtocolErro
 
 export type Interaction = { "kind": "permission", interactionId: string, request: RequestPermissionRequest, } | { "kind": "elicitation", interactionId: string, request: CreateElicitationRequest, };
 
-export type UrlFlow = { 
+export type UrlFlow = {
 /**
  * The accepted elicitation; identifies the flow.
  */
-interactionId: string, 
+interactionId: string,
 /**
  * Agent-chosen; may be reused after the flow ends.
  */
@@ -108,15 +108,15 @@ elicitationId: string, request: CreateElicitationRequest, status: UrlFlowState, 
 
 export type UrlFlowState = "waiting" | "completed" | "ended";
 
-export type Terminal = { 
+export type Terminal = {
 /**
  * Session: the Agent's ID; global: the operation ID.
  */
-terminalId: string, 
+terminalId: string,
 /**
  * A bounded tail (`trim`, protocol §5.3).
  */
-output: string, truncated: boolean, exitStatus: ExitStatus | null, 
+output: string, truncated: boolean, exitStatus: ExitStatus | null,
 /**
  * Its handle is gone and the output frozen.
  */
@@ -124,49 +124,49 @@ released: boolean, };
 
 export type ExitStatus = { exitCode: number | null, signal: string | null, };
 
-export type LoginTerminal = { terminalId: string, output: string, truncated: boolean, exitStatus: ExitStatus | null, 
+export type LoginTerminal = { terminalId: string, output: string, truncated: boolean, exitStatus: ExitStatus | null,
 /**
  * The authentication method it runs.
  */
-methodId: string, 
+methodId: string,
 /**
  * Always `false`: a login's handle lasts until it is dismissed.
  */
 released: boolean, };
 
-export type SessionLive = { op: Operation, 
+export type SessionLive = { op: Operation,
 /**
  * Pending, by interaction ID (protocol §4.4): beside the operation, not part of it.
  */
-interactions: { [key in string]: Interaction }, 
+interactions: { [key in string]: Interaction },
 /**
  * By interaction ID.
  */
-urlFlows: { [key in string]: UrlFlow }, sessionId: string, cwd: string, controls: SessionControls, 
+urlFlows: { [key in string]: UrlFlow }, sessionId: string, cwd: string, controls: SessionControls,
 /**
  * Agent terminals, those with a handle and those released whose output an entry embeds.
  */
-terminals: { [key in string]: Terminal }, 
+terminals: { [key in string]: Terminal },
 /**
  * A close request is outstanding.
  */
 closing: boolean, };
 
-export type GlobalLive = { op: Operation, interactions: { [key in string]: Interaction }, urlFlows: { [key in string]: UrlFlow }, agent: AgentInfo, 
+export type GlobalLive = { op: Operation, interactions: { [key in string]: Interaction }, urlFlows: { [key in string]: UrlFlow }, agent: AgentInfo,
 /**
  * Sessions the bridge holds.
  */
-sessions: { [key in string]: SessionSummary }, 
+sessions: { [key in string]: SessionSummary },
 /**
  * Terminal logins, by operation ID.
  */
 terminals: { [key in string]: LoginTerminal }, };
 
-export type CatalogLive = { op: Operation, interactions: { [key in string]: Interaction }, urlFlows: { [key in string]: UrlFlow }, 
+export type CatalogLive = { op: Operation, interactions: { [key in string]: Interaction }, urlFlows: { [key in string]: UrlFlow },
 /**
  * Changes when the Agent's list may have changed.
  */
-revision: string, 
+revision: string,
 /**
  * The pages listed since `revision` last changed, in order.
  */
@@ -184,23 +184,35 @@ export type McpServerSummary = { name: string, type: McpServerKind, };
 
 export type McpServerKind = "stdio" | "http" | "sse" | "acp";
 
-export type SessionSummary = { sessionId: string, cwd: string, 
+export type SessionSummary = { activityRev: number, sessionId: string, cwd: string,
 /**
  * `controls.info.title`.
  */
-title: string | null, op: OperationSummary, pending: PendingCounts, 
+title: string | null, op: OperationSummary, pending: PendingCounts,
 /**
  * The `create` or `fork` that installed the session, while it is held.
  */
 origin?: string, };
 
+export type OpHead = { id: string, scope: string, after: string | null, kind: OperationKind, status: OperationStatus, cancelRequested: boolean, stopReason?: string, error?: ErrorSummary, };
+
+export type ErrorSummary = { code: ErrorCode,
+/**
+ * For `agent_error`: the ACP error's integer `code`.
+ */
+agentCode?: number, };
+
+export type End = { reason: EndReason, final: boolean, error?: ErrorSummary, };
+
+export type EndReason = "deleted" | "closed" | "load_failed" | "absent" | "replaced";
+
 export type OperationSummary = { kind: OperationKind, status: OperationStatus, };
 
 export type PendingCounts = { interactions: number, urlFlows: number, };
 
-export type End = { reason: EndReason, error?: ProtocolError, };
+export type ScopeEnd = { reason: ScopeEndReason, error?: ProtocolError, };
 
-export type EndReason = "deleted" | "closed" | "load_failed";
+export type ScopeEndReason = "deleted" | "closed" | "load_failed";
 
 export type OpRequest = { "kind": "prompt", id: string, expect: string, args: PromptArgs, } | { "kind": "fork", id: string, expect: string, args: ForkArgs, } | { "kind": "create", id: string, expect: string, args: CreateArgs, } | { "kind": "delete", id: string, expect: string, args: DeleteArgs, } | { "kind": "authenticate", id: string, expect: string, args: MethodArgs, } | { "kind": "logout", id: string, expect: string, args: Empty, } | { "kind": "terminal_login", id: string, expect: string, args: TerminalLoginArgs, } | { "kind": "list", id: string, expect: string, args: ListArgs, } | { "kind": "cancel", expect: string, args: Empty, };
 
@@ -220,7 +232,7 @@ export type MethodArgs = { methodId: string, };
 
 export type TerminalLoginArgs = { methodId: string, cols: number, rows: number, };
 
-export type ListArgs = { cursor?: string, 
+export type ListArgs = { cursor?: string,
 /**
  * Refused with `catalog_changed` unless it is `catalog.live.revision`.
  */
@@ -232,7 +244,7 @@ export type OpAccepted = { op: string, };
 
 export type SessionCreated = { sessionId: string, };
 
-export type CatalogPage = { revision: string, sessions: Array<import("@agentclientprotocol/sdk").SessionInfo>, nextCursor: string | null, 
+export type CatalogPage = { revision: string, sessions: Array<import("@agentclientprotocol/sdk").SessionInfo>, nextCursor: string | null,
 /**
  * The Agent's `_meta` of this page.
  */
@@ -246,7 +258,7 @@ export type TerminalResize = { cols: number, rows: number, };
 
 export type ContextMatches = { matches: Array<ContextMatch>, };
 
-export type ContextMatch = { 
+export type ContextMatch = {
 /**
  * Absolute.
  */

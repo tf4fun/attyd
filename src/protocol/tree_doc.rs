@@ -1,4 +1,4 @@
-//! The revision 4 tree as the bridge's state projects it (docs/protocol-r4-design.md §4.2).
+//! The revision 4 tree as the bridge's state projects it (docs/protocol.md).
 //!
 //! A projection of the registry into the `Spec` the tree is committed from, keeping unchanged
 //! entry values and the attachment blocks their references name. The operation is split into
@@ -25,6 +25,7 @@ use crate::session_registry::SessionRegistry;
 /// The operation without its input, result and the body of its error (§4.4).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct OpHead {
     pub id: String,
     pub scope: String,
@@ -33,6 +34,10 @@ pub(crate) struct OpHead {
     pub status: OperationStatus,
     pub cancel_requested: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub stop_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub error: Option<ErrorSummary>,
 }
 
@@ -40,10 +45,12 @@ pub(crate) struct OpHead {
 #[cfg_attr(test, derive(Deserialize))]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct ErrorSummary {
     pub code: ErrorCode,
     /// For `agent_error`: the ACP error's integer `code`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub agent_code: Option<i64>,
 }
 
@@ -73,6 +80,15 @@ pub(crate) fn split_operation(operation: &Operation) -> (OpHead, Value) {
         kind: operation.kind,
         status: operation.status,
         cancel_requested: operation.cancel_requested,
+        stop_reason: match operation.status {
+            OperationStatus::Running => None,
+            OperationStatus::Cancelled => Some("cancelled".into()),
+            OperationStatus::Failed => Some("error".into()),
+            OperationStatus::Completed => Some(operation.result.as_ref()
+                .and_then(|result| result["stopReason"].as_str())
+                .filter(|s| s.len() <= 64)
+                .unwrap_or("completed").into()),
+        },
         error: operation.error.as_ref().map(ErrorSummary::of),
     };
     let mut detail = Map::new();
@@ -125,11 +141,23 @@ fn common(
     ]
 }
 
+// Publication revisions belong to the tree, not the bridge's live DTO.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionSummary<'a> {
+    #[serde(flatten)]
+    live: &'a super::documents::SessionSummary,
+    activity_rev: u64,
+}
+
 /// `/global`.
-pub(crate) fn global(registry: &SessionRegistry, agent: &AgentInfo) -> Spec {
+fn global(registry: &SessionRegistry, agent: &AgentInfo, sessions: &BTreeMap<String, Memo>) -> Spec {
     let live = project::project_global(registry, agent);
     let mut children = common(&live.op, &live.interactions, &live.url_flows);
-    children.push(("sessions", values(&live.sessions)));
+    children.push(("sessions", Spec::map(live.sessions.iter().map(|(id, live)| {
+        (id.clone(), value(SessionSummary { live, activity_rev: sessions[id].activity_rev }))
+    }))));
     children.push(("terminals", terminals(&live.terminals)));
     Spec::object(fields(json!({ "agent": live.agent })), children)
 }
@@ -262,6 +290,8 @@ pub(crate) struct Projector {
 #[cfg_attr(test, derive(Clone))]
 #[derive(Default)]
 struct Memo {
+    activity_rev: u64,
+    last_op: Option<Spec>,
     entries: Vec<PublishedEntry>,
     /// The blocks referenced by this session's published entries, counted per reference.
     attachments: AttachmentIndex,
@@ -413,7 +443,7 @@ impl Projector {
                 Some((id, spec))
             })
             .collect();
-        let mut global = global(registry, agent);
+        let mut global = global(registry, agent, &self.sessions);
         if let Spec::Object { children, .. } = &mut global {
             children.insert("loadFailures".into(), self.load_failures());
             children.insert("ops".into(), self.ops("global"));
@@ -447,6 +477,12 @@ impl Projector {
             ..Memo::default()
         });
         fields.insert("heldSince".into(), json!(memo.held_since));
+        // Sort on operation transitions and new user turns. Streaming an
+        // answer must not wake every subscriber of /global on every token.
+        if memo.last_op.as_ref() != children.get("op") {
+            memo.last_op = children.get("op").cloned();
+            memo.activity_rev = next_rev;
+        }
         if memo.timeline != state.timeline_epoch {
             memo.history_rev = next_rev;
             memo.timeline = state.timeline_epoch.clone();
@@ -467,6 +503,9 @@ impl Projector {
                     match cache.get(position) {
                         Some(cached) if Arc::ptr_eq(&cached.source, entry) => {}
                         _ => {
+                            if matches!(&**entry, Entry::Message(message) if message.role == Role::User) {
+                                memo.activity_rev = next_rev;
+                            }
                             let (value, attachments) = publish_entry_referencing(entry, &mut memo.attachments);
                             let published = PublishedEntry { source: Arc::clone(entry), value: Arc::new(value), attachments };
                             if position < cache.len() {

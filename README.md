@@ -87,6 +87,7 @@ See [deployment guidance](docs/usage.md#deployment-and-trust-boundaries).
 - [Documentation map](docs/README.md) — current contracts, implementation, evidence, and historical references.
 - [Usage](docs/usage.md) — installation, configuration, remote connections, and agent examples.
 - [ACP compatibility](docs/acp-coverage.md) — supported features and protocol boundaries.
+- [BranchSync v1](https://github.com/tf4fun/branchsync) — the browser and device [API](docs/protocol.md) under `/bs/v1`.
 - [Contributor guide](AGENTS.md), [tests](docs/testing.md), and [protocol](docs/protocol.md) with its [implementation plan](docs/state-sync.md) — development and verification.
 - [Security policy](SECURITY.md) — reporting vulnerabilities and support scope.
 

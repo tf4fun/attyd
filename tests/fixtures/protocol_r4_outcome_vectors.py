@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates the outcome vectors of revision 4 writes (docs/protocol-r4-design.md §9.3).
+"""Generates the outcome vectors of revision 4 writes (docs/protocol.md).
 
 Run from the repository root:  python3 tests/fixtures/protocol_r4_outcome_vectors.py
 
@@ -85,7 +85,7 @@ CASES = [
 
 if __name__ == "__main__":
     (HERE / "protocol-r4-outcome-vectors.json").write_text(json.dumps({
-        "comment": "Outcomes of lost write answers (docs/protocol-r4-design.md §9.3), computed by an independent statement of the table. Both the bridge and shared/ must reproduce them.",
+        "comment": "Outcomes of lost write answers (docs/protocol.md), computed by an independent statement of the table. Both the bridge and shared/ must reproduce them.",
         "cases": [
             dict(name=name, target=t, request=r, expected=outcome(t, r)) for name, t, r in CASES
         ],

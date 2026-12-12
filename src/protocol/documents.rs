@@ -381,6 +381,7 @@ pub(crate) struct PendingCounts {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(rename = "ScopeEnd"))]
 pub(crate) struct End {
     pub reason: EndReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -391,6 +392,7 @@ pub(crate) struct End {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, ts(rename = "ScopeEndReason"))]
 pub(crate) enum EndReason {
     Deleted,
     /// A `close` action succeeded (protocol §7).

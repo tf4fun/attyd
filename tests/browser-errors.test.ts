@@ -3,7 +3,7 @@ import { isExpectedHttpError, type ExpectedHttpError } from "./browser/browser-e
 
 const pageUrl = "http://127.0.0.1:7331/sessions/saved-session";
 const missing = "Failed to load resource: the server responded with a status of 404 (Not Found)";
-const sessionNode = "/api/v2/nodes/sessions/saved-session";
+const sessionNode = "/bs/v1/nodes/sessions/saved-session";
 
 describe("browser expected HTTP errors", () => {
   const unavailable = "Failed to load resource: the server responded with a status of 503 (Service Unavailable)";
@@ -19,10 +19,10 @@ describe("browser expected HTTP errors", () => {
 
   it.each([
     `http://other-host:7331${sessionNode}`,
-    "http://127.0.0.1:7331/api/v2/nodes/sessions/another-session",
+    "http://127.0.0.1:7331/bs/v1/nodes/sessions/another-session",
     `http://127.0.0.1:7331${sessionNode}/ops`,
-    "http://127.0.0.1:7331/api/v2/nodes/global",
-    "http://127.0.0.1:7331/api/v2/stream?follow=/global",
+    "http://127.0.0.1:7331/bs/v1/nodes/global",
+    "http://127.0.0.1:7331/bs/v1/stream?follow=/global",
     "http://127.0.0.1:7331/assets/client.js",
     "not a URL",
   ])("keeps other resources visible during a deliberate outage: %s", (url) => {

@@ -1,4 +1,4 @@
-// The write side of the client of revision 4 (docs/protocol-r4-design.md §8, §9): operations with
+// The write side of the client of BranchSync v1 (docs/protocol.md): operations with
 // client-chosen ids written to targets, every one answered 202, and actions. The transport is faked so each
 // case fixes the order of HTTP answers itself.
 import { describe, expect, it } from "vitest";
@@ -15,7 +15,7 @@ import { WriteQueue, type HttpFetch } from "../shared/protocol-client";
 import type { OpRecord } from "../shared/outcome";
 
 const S = "session/S";
-const OPS = "/api/v2/targets/sessions/S/ops";
+const OPS = "/bs/v1/targets/sessions/S/ops";
 const ID = "AAAAAAAAAAAAAAAAAAAAAA";
 
 interface Call {
@@ -195,7 +195,7 @@ describe("operation writes (§6)", () => {
     const first = ops.write(S, prompt);
     calls[0].lose();
     const write = uncertainWrite(await first);
-    expect(ops.resolutionUrl(write)).toBe(`/api/v2/targets/sessions/S/ops/${ID}?expect=op-A&instance=I&at=7`);
+    expect(ops.resolutionUrl(write)).toBe(`/bs/v1/targets/sessions/S/ops/${ID}?expect=op-A&instance=I&at=7`);
     expect(ops.resolveFrom(write, { outcome: "admitted", record: {} })).toBe("admitted");
     expect(ops.resolveFrom(write, { outcome: "superseded" })).toBe("not_admitted");
     for (const answer of [{ outcome: "open" }, { outcome: "unknown", reason: "restarted" }, "nonsense", undefined]) {
@@ -252,7 +252,7 @@ describe("actions (§7)", () => {
   it("restarts the Agent in global: an empty body, done on 204, refused when a connection runs", async () => {
     const { calls, client } = actions();
     const started = client.restart();
-    expect(calls[0]).toMatchObject({ url: "/api/v2/targets/global/actions/restart", method: "POST", body: {} });
+    expect(calls[0]).toMatchObject({ url: "/bs/v1/targets/global/actions/restart", method: "POST", body: {} });
     calls[0].respond(204);
     expect(await started).toEqual({ kind: "done" });
 
@@ -269,7 +269,7 @@ describe("actions (§7)", () => {
     const { calls, client } = actions();
     const outcome = client.answer(S, "int 1", { outcome: { outcome: "selected", optionId: "allow" } });
     expect(calls[0]).toMatchObject({
-      url: "/api/v2/targets/sessions/S/resources/int%201/answer",
+      url: "/bs/v1/targets/sessions/S/resources/int%201/answer",
       body: { outcome: { outcome: "selected", optionId: "allow" } },
     });
     calls[0].respond(204);
@@ -294,13 +294,13 @@ describe("actions (§7)", () => {
   it("sets a mode and an option, held until the Agent answers", async () => {
     const { calls, client } = actions();
     const mode = client.setMode(S, "plan");
-    expect(calls[0]).toMatchObject({ url: "/api/v2/targets/sessions/S/actions/set_mode", body: { modeId: "plan" } });
+    expect(calls[0]).toMatchObject({ url: "/bs/v1/targets/sessions/S/actions/set_mode", body: { modeId: "plan" } });
     calls[0].respond(200, {});
     expect(await mode).toEqual({ kind: "done" });
 
     const option = client.setConfig(S, "verbose", true);
     expect(calls[1]).toMatchObject({
-      url: "/api/v2/targets/sessions/S/actions/set_config",
+      url: "/bs/v1/targets/sessions/S/actions/set_config",
       body: { configId: "verbose", value: true },
     });
     calls[1].respond(200, {});
@@ -318,7 +318,7 @@ describe("actions (§7)", () => {
   it("closes a session, and a refusal before anything was sent is refused", async () => {
     const { calls, client } = actions();
     const closed = client.close(S);
-    expect(calls[0]).toMatchObject({ url: "/api/v2/targets/sessions/S/actions/close", body: {} });
+    expect(calls[0]).toMatchObject({ url: "/bs/v1/targets/sessions/S/actions/close", body: {} });
     calls[0].respond(409, { error: { code: "not_allowed", message: "closing" } });
     expect(await closed).toEqual({ kind: "refused", error: { code: "not_allowed", message: "closing" } });
   });
@@ -328,7 +328,7 @@ describe("actions (§7)", () => {
     const first = client.input("global", "t1", "a");
     const second = client.input("global", "t1", "b");
     expect(calls).toHaveLength(1);
-    expect(calls[0].url).toBe("/api/v2/targets/global/resources/t1/input");
+    expect(calls[0].url).toBe("/bs/v1/targets/global/resources/t1/input");
     calls[0].respond(204);
     await first;
     await Promise.resolve();
@@ -338,7 +338,7 @@ describe("actions (§7)", () => {
     expect(await second).toEqual({ kind: "done" });
 
     const dismissed = client.dismiss("global", "t1");
-    expect(calls[2].url).toBe("/api/v2/targets/global/resources/t1/dismiss");
+    expect(calls[2].url).toBe("/bs/v1/targets/global/resources/t1/dismiss");
     calls[2].respond(204);
     expect(await dismissed).toEqual({ kind: "done" });
   });

@@ -4,7 +4,7 @@
 Run from the repository root:  python3 tests/fixtures/protocol_r4_vectors.py
 
 Computed by an implementation that shares no code with either runtime
-(docs/protocol-r4-design.md §4.6, §5): UTF-8 segmentation, the text chain, window
+(docs/protocol.md): UTF-8 segmentation, the text chain, window
 continuation and the value, object, map and list hashes, with SHA-256 from hashlib and
 canonical JSON for the value domain used (strings, integers within 2^53, booleans, null,
 arrays, objects).
@@ -263,7 +263,7 @@ def node_cases():
 
 if __name__ == "__main__":
     (HERE / "protocol-r4-hash-vectors.json").write_text(json.dumps({
-        "comment": "Revision 4 hash vectors (docs/protocol-r4-design.md §4.6, §5), computed by an independent implementation (Python hashlib and its own canonical JSON). Both the Rust and the TypeScript hashes must reproduce them.",
+        "comment": "Revision 4 hash vectors (docs/protocol.md), computed by an independent implementation (Python hashlib and its own canonical JSON). Both the Rust and the TypeScript hashes must reproduce them.",
         "L": L,
         "text": text_cases(),
         "windows": window_cases(),

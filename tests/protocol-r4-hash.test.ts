@@ -1,4 +1,4 @@
-// The client's revision 4 hashes (design §4.6, §5) against the vectors an independent
+// The client's BranchSync v1 hashes (design §4.6, §5) against the vectors an independent
 // implementation computed (tests/fixtures/protocol_r4_vectors.py); src/protocol/hash.rs
 // reproduces the same file.
 import { readFileSync } from "node:fs";
@@ -54,7 +54,7 @@ function node(tree: NodeVector): Hash {
   }
 }
 
-describe("revision 4 hashes", () => {
+describe("BranchSync v1 hashes", () => {
   it("uses the vectors' segment length", () => {
     expect(SEGMENT_LENGTH).toBe(vectors.L);
   });

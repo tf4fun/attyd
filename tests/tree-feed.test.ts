@@ -1,4 +1,4 @@
-// The stream client of revision 4 (design §6.1, §6.5). The transport is faked so each case fixes
+// The stream client of BranchSync v1 (design §6.1, §6.5). The transport is faked so each case fixes
 // the order of stream events and reconnects itself.
 import { describe, expect, it } from "vitest";
 import { wire } from "../shared/digest";
@@ -67,12 +67,12 @@ function params(url: string) {
 }
 
 describe("following paths", () => {
-  it("opens the revision 4 stream for the paths and keeps what it delivers", () => {
+  it("opens the BranchSync v1 stream for the paths and keeps what it delivers", () => {
     const { client, last } = harness();
     const changed: string[] = [];
     client.subscribe((path) => changed.push(path));
     client.follow([{ path: S }]);
-    expect(new URL(last().url, "http://bridge.test").pathname).toBe("/api/v2/stream");
+    expect(new URL(last().url, "http://bridge.test").pathname).toBe("/bs/v1/stream");
     expect(params(last().url).getAll("follow")).toEqual([S]);
     expect(params(last().url).has("have")).toBe(false);
 
@@ -100,9 +100,9 @@ describe("following paths", () => {
     client.follow([{ path: S }]);
     last().emit(first());
     expect(client.endOf(S)).toBeUndefined();
-    last().emit({ rev: 11, changes: [{ path: S, end: { reason: "load_failed", error: { code: "agent_error", agentCode: -32000 } } }] });
+    last().emit({ rev: 11, changes: [{ path: S, end: { final: false, reason: "load_failed", error: { code: "agent_error", agentCode: -32000 } } }] });
     expect(client.get(S)).toBeUndefined();
-    expect(client.endOf(S)).toEqual({ reason: "load_failed", error: { code: "agent_error", agentCode: -32000 } });
+    expect(client.endOf(S)).toEqual({ final: false, reason: "load_failed", error: { code: "agent_error", agentCode: -32000 } });
     expect(changed).toEqual([S, S]);
     client.follow([{ path: S }]);
     expect(client.endOf(S)).toBeUndefined();
@@ -120,6 +120,17 @@ describe("following paths", () => {
 });
 
 describe("a stream that fails", () => {
+  it("retries an overflow with a larger frame and the last installed version", () => {
+    const h = harness();
+    h.client.follow([{ path: S }]);
+    h.last().emit(first());
+    h.last().emit({ rev: 11, overflow: { all: true, bytes: 1_200_000 } });
+    h.runScheduled();
+    const query = params(h.last().url);
+    expect(Number(query.get("maxEvent"))).toBeGreaterThanOrEqual(1_200_000);
+    expect(query.get("have")).toBe(`${S}:3`);
+  });
+
   it("subscribes again later with the instance and the version it holds", () => {
     const h = harness();
     h.client.follow([{ path: S }]);

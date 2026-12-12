@@ -1,4 +1,4 @@
-// A minimal client of protocol revision 4 for a small device (docs/protocol-r4-design.md scenario
+// A minimal client of BranchSync v1 for a small device (docs/protocol.md scenario
 // S1): it follows the latest output of one session as a window of its text and the head of the
 // session's operation, and nothing else. It is built from the shared replica set and shares no state
 // with the page: it reads a stream or polls, writes a prompt with the `expect` it read, and keeps
@@ -8,6 +8,8 @@
 // fewer than `window + L` bytes of one window's text, so applying an event on a copy needs under
 // `2 (window + L)` bytes of text, whatever the output's length.
 
+import { child, urlPath } from "@branchsync/client";
+import type { OpHead } from "../shared/protocol.js";
 import { newOperationId } from "../shared/write-resolution.js";
 import { RequestOrder } from "../shared/request-order.js";
 import { isTextWindow } from "../shared/tree-hash.js";
@@ -26,12 +28,6 @@ export interface ReferenceStats {
   maxHeldTextBytes: number;
   /** The most text held while an event is applied: what was held plus what the event carried. */
   peakTextBytes: number;
-}
-
-export interface OpHead {
-  id: string;
-  kind: string;
-  status: string;
 }
 
 export interface OutputWindow {
@@ -62,7 +58,7 @@ export class ReferenceClient {
   readonly streamErrors: string[] = [];
   readonly #follow: readonly Follow[];
   readonly #feed: TreeFeedClient;
-  readonly #set = new TreeReplicaSet("/api/v2/stream");
+  readonly #set = new TreeReplicaSet("/bs/v1/stream");
   /** Which answers of a poll may be installed (design §7.3). */
   readonly #order = new RequestOrder();
   readonly #fetch: typeof fetch;
@@ -90,11 +86,11 @@ export class ReferenceClient {
   }
 
   get outputPath(): string {
-    return `/views/${this.session}/output/latest`;
+    return `${child("/views", this.session)}/output/latest`;
   }
 
   get opPath(): string {
-    return `/sessions/${this.session}/op`;
+    return `${child("/sessions", this.session)}/op`;
   }
 
   /** Follows the two paths on a stream. */
@@ -102,12 +98,12 @@ export class ReferenceClient {
     this.#feed.follow(this.#follow);
   }
 
-  /** Asks for the two paths once, with what the client holds (`GET /api/v2/nodes/…`). */
+  /** Asks for the two paths once, with what the client holds (`GET /bs/v1/nodes/…`). */
   async poll(): Promise<"changed" | "unchanged"> {
     let changed = false;
     for (const follow of this.#follow) {
       const ticket = this.#order.issue();
-      const node = new URL(`/api/v2/nodes${follow.path}`, this.origin);
+      const node = new URL(`/bs/v1/nodes${urlPath(follow.path)}`, this.origin);
       const held = this.#set.get(follow.path);
       if (held !== undefined && this.#set.instance !== undefined) {
         node.searchParams.set("instance", this.#set.instance);
@@ -173,7 +169,7 @@ export class ReferenceClient {
     const expect = request.expect ?? this.op?.id;
     if (expect === undefined) throw new Error("the operation head is not held yet");
     const id = request.id ?? newOperationId();
-    const response = await fetch(new URL(`/api/v2/targets/sessions/${encodeURIComponent(this.session)}/ops`, this.origin), {
+    const response = await fetch(new URL(`/bs/v1/targets/sessions/${encodeURIComponent(this.session)}/ops`, this.origin), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ id, expect, kind: "prompt", args: { prompt: [{ type: "text", text }] } }),

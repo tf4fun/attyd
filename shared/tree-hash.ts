@@ -1,4 +1,4 @@
-// Content hashes of protocol revision 4 (docs/protocol-r4-design.md §4.6, §5), the client half of
+// Content hashes of BranchSync v1 (docs/protocol.md), the client half of
 // src/protocol/hash.rs. Both reproduce tests/fixtures/protocol-r4-hash-vectors.json.
 //
 // Text is hashed as a chain over fixed 4 KiB UTF-8 segments, so a window of a text can be

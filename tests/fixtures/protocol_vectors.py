@@ -96,7 +96,9 @@ def apply_op(doc, op):
         else:
             parent[key] = target + op["text"]
     elif kind == "trim":
-        parent[key] = parent[key][op["count"]:]
+        value = parent[key]
+        count = op["count"]
+        parent[key] = value.encode("utf-8")[count:].decode("utf-8") if isinstance(value, str) else value[count:]
     else:
         raise ValueError(kind)
     return doc

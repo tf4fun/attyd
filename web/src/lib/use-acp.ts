@@ -1,4 +1,4 @@
-// The web UI on protocol revision 3 (docs/protocol.md).
+// The web UI on BranchSync v1 (docs/protocol.md).
 //
 // One stream follows `global`, `catalog` and the session the page shows; the verifying
 // replica engine applies its events, and the page is a projection of the replicas'
@@ -13,7 +13,7 @@ import type {
   ContextMatch,
   ContextMatches,
   ContextRead,
-  End,
+  ScopeEnd as End,
   Interaction,
   PromptBlock,
 } from "../../../shared/protocol";
@@ -1050,14 +1050,14 @@ export class Workspace {
   searchWorkspaceContext = async (query: string): Promise<ContextMatch[]> => {
     const shown = this.#shown();
     if (shown == null) throw new Error(i18n.t("errors.searchNotReady"));
-    const body = await readJson(`/api/v2/sessions/${encodeURIComponent(shown.live.sessionId)}/files?${new URLSearchParams({ query })}`);
+    const body = await readJson(`/bs/v1/sessions/${encodeURIComponent(shown.live.sessionId)}/files?${new URLSearchParams({ query })}`);
     return isRecord(body) && Array.isArray(body.matches) ? (body as unknown as ContextMatches).matches : [];
   };
 
   readWorkspaceContext = async (path: string): Promise<ContextAttachment> => {
     const shown = this.#shown();
     if (shown == null) throw new Error(i18n.t("errors.contextNotReady"));
-    const body = await readJson(`/api/v2/sessions/${encodeURIComponent(shown.live.sessionId)}/files/content?${new URLSearchParams({ path })}`);
+    const body = await readJson(`/bs/v1/sessions/${encodeURIComponent(shown.live.sessionId)}/files/content?${new URLSearchParams({ path })}`);
     if (!isRecord(body) || !isRecord(body.attachment)) throw new Error(i18n.t("errors.contextNotReady"));
     return (body as unknown as ContextRead).attachment;
   };

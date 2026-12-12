@@ -28,7 +28,7 @@ export function createAttachmentReader(
     acquire(reference) {
       let entry = entries.get(reference.id);
       if (entry == null) {
-        const read = fetch(`/api/v2/sessions/${encodeURIComponent(sessionId)}/attachments/${reference.id}`)
+        const read = fetch(`/bs/v1/sessions/${encodeURIComponent(sessionId)}/attachments/${reference.id}`)
           .then(async (response) => {
             if (!response.ok) throw new Error(`attachment ${reference.id} is not available (${response.status})`);
             // The body is the bytes the ID hashes (protocol §8): bytes that do not are not shown.

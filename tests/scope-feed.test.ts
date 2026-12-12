@@ -125,7 +125,7 @@ describe("the documents of the scopes", () => {
     expect(new URL(last().url, "http://x").searchParams.getAll("cwd")).toEqual(["s:/w"]);
     last().emit({
       instance: "I", rev: 9,
-      changes: [snapshot("/global", global(), 3), { path: "/sessions/s", end: { reason: "absent" } }],
+      changes: [snapshot("/global", global(), 3), { path: "/sessions/s", end: { final: false, reason: "absent" } }],
     });
     expect(changed).toEqual(["global"]);
     expect(scopes.endOf("session/s")).toBeUndefined();
@@ -143,13 +143,13 @@ describe("the documents of the scopes", () => {
       instance: "I", rev: 9,
       changes: [
         snapshot("/global", global({ loadFailures: { s: failure } }), 3),
-        { path: "/sessions/s", end: { reason: "load_failed", error: { code: "agent_error", agentCode: -32000 } } },
+        { path: "/sessions/s", end: { final: false, reason: "load_failed", error: { code: "agent_error", agentCode: -32000 } } },
       ],
     });
     expect(scopes.get("session/s")).toBeUndefined();
     expect(scopes.endOf("session/s")).toEqual({ reason: "load_failed", error: failure });
     expect(changed).toContain("session/s");
-    last().emit({ rev: 10, changes: [{ path: "/sessions/s", end: { reason: "deleted" } }] });
+    last().emit({ rev: 10, changes: [{ path: "/sessions/s", end: { final: false, reason: "deleted" } }] });
     expect(scopes.endOf("session/s")).toMatchObject({ reason: "deleted" });
   });
 });

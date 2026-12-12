@@ -236,6 +236,7 @@ impl Consumer {
                 window: None,
             }],
             cwd: BTreeMap::new(),
+            ..Default::default()
         });
     }
 }
