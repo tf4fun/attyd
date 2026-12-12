@@ -851,7 +851,7 @@ mod tests {
         (
             AgentContext {
                 state,
-                mcp: McpManager::new(PathBuf::from("/tmp"), Vec::new()),
+                mcp: McpManager::new(PathBuf::from("/tmp"), Vec::new(), Arc::default()),
                 sink,
                 terminals: None,
                 filesystem: None,

@@ -10,6 +10,7 @@
     "ops",
     "sessions",
     "loadFailures",
+    "diagnostics",
     "terminals",
     "interactions",
     "urlFlows"
@@ -49,6 +50,11 @@
   },
   {
    "path": "/global/loadFailures/*",
+   "kind": "value",
+   "rule": "none"
+  },
+  {
+   "path": "/global/diagnostics",
    "kind": "value",
    "rule": "none"
   },

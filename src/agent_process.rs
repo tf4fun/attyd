@@ -10,33 +10,28 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use futures::future::{Either, select};
 use futures::{Stream, stream};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
-const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(1);
-const STDERR_CHUNK_BYTES: usize = 8 * 1024;
+use crate::protocol::{diagnostics::Diagnostics, documents::DiagnosticSource};
 
-type StderrCallback = Arc<dyn Fn(String) + Send + Sync + 'static>;
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(1);
+
 type FatalCallback = Arc<dyn Fn(Error) + Send + Sync + 'static>;
 
 pub struct StdioAcpAgent {
     config: AcpAgentConfig,
-    stderr_callback: Option<StderrCallback>,
+    diagnostics: Arc<Diagnostics>,
     fatal_callback: Option<FatalCallback>,
 }
 
 impl StdioAcpAgent {
-    pub fn new(config: AcpAgentConfig) -> Self {
+    pub fn new(config: AcpAgentConfig, diagnostics: Arc<Diagnostics>) -> Self {
         Self {
             config,
-            stderr_callback: None,
+            diagnostics,
             fatal_callback: None,
         }
-    }
-
-    pub fn on_stderr(mut self, callback: impl Fn(String) + Send + Sync + 'static) -> Self {
-        self.stderr_callback = Some(Arc::new(callback));
-        self
     }
 
     pub fn on_fatal(mut self, callback: impl Fn(Error) + Send + Sync + 'static) -> Self {
@@ -85,26 +80,17 @@ impl StdioAcpAgent {
             .stdout
             .take()
             .ok_or_else(|| Error::internal_error().data("Failed to open Agent stdout"))?;
-        let mut child_stderr = child
+        let child_stderr = child
             .stderr
             .take()
             .ok_or_else(|| Error::internal_error().data("Failed to open Agent stderr"))?;
         let mut child = ProcessGuard(child);
 
-        let stderr_callback = self.stderr_callback;
         let fatal_callback = self.fatal_callback;
         let stderr_future = async move {
-            let mut buffer = vec![0_u8; STDERR_CHUNK_BYTES];
-            loop {
-                match child_stderr.read(&mut buffer).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => {
-                        if let Some(callback) = &stderr_callback {
-                            callback(String::from_utf8_lossy(&buffer[..count]).into_owned());
-                        }
-                    }
-                }
-            }
+            self.diagnostics
+                .capture(DiagnosticSource::Agent, child_stderr)
+                .await;
         };
 
         let (incoming_tx, incoming) = mpsc::unbounded::<std::io::Result<String>>();

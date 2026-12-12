@@ -29,6 +29,7 @@ use crate::mcp::McpManager;
 use crate::mcp_config::{server_name, server_type};
 use crate::options::{Options, Transport};
 use crate::ordered_ingress::{RequestClass, RequestOwner};
+use crate::protocol::diagnostics::Diagnostics;
 use crate::protocol::documents::{OperationKind as OpKind, Scope as OpScope};
 use crate::protocol::wire;
 use crate::runtime_state::{
@@ -1438,15 +1439,13 @@ pub(crate) async fn run_publishing(
     publication: crate::protocol::publication::Publication,
 ) {
     let sink = EventSink { tx: events };
+    let diagnostics = Arc::new(Diagnostics::default());
     let result = match options.transport {
         Transport::Stdio => {
             let config = AcpAgentConfig::new(&options.command[0])
                 .args(options.command.iter().skip(1).cloned());
             let (fatal_tx, mut fatal_rx) = mpsc::unbounded_channel();
-            let agent = StdioAcpAgent::new(config)
-                .on_stderr(move |chunk| {
-                    tracing::debug!(target: "attyd::agent_stderr", "{chunk}");
-                })
+            let agent = StdioAcpAgent::new(config, diagnostics.clone())
                 .on_fatal(move |error| {
                     let _ = fatal_tx.send(error);
                 });
@@ -1457,6 +1456,7 @@ pub(crate) async fn run_publishing(
                 sink.clone(),
                 cancellation.clone(),
                 publication,
+                diagnostics,
             );
             tokio::pin!(connection);
             tokio::select! {
@@ -1490,6 +1490,7 @@ pub(crate) async fn run_publishing(
                 sink.clone(),
                 cancellation.clone(),
                 publication,
+                diagnostics,
             )
             .await
         }
@@ -1505,6 +1506,7 @@ pub(crate) async fn run_publishing(
                 sink.clone(),
                 cancellation.clone(),
                 publication,
+                diagnostics,
             )
             .await
         }
@@ -1547,6 +1549,7 @@ where
         sink,
         cancellation,
         crate::protocol::publication::Publication::default(),
+        Arc::default(),
     )
     .await
 }
@@ -1562,10 +1565,12 @@ async fn run_generation<T>(
     sink: EventSink,
     cancellation: CancellationToken,
     publication: crate::protocol::publication::Publication,
+    diagnostics: Arc<Diagnostics>,
 ) -> Result<(), Error>
 where
     T: ConnectTo<Client>,
 {
+    let feed = publication.lock().feed.clone();
     let mut state = BridgeState::default();
     state.protocol.publication = publication;
     state.seed_from_previous_connection();
@@ -1575,15 +1580,19 @@ where
     memory_retention_tests::capture_coordinator_state(&state);
     let result = match transport {
         Ok(transport) => {
-            run_connection_with(
+            let connection = run_connection_with(
                 state.clone(),
                 transport,
                 options,
                 commands,
                 sink,
                 cancellation,
-            )
-            .await
+                diagnostics.clone(),
+            );
+            tokio::select! {
+                result = connection => result,
+                () = diagnostics.publish(feed) => unreachable!(),
+            }
         }
         Err(error) => Err(error),
     };
@@ -1600,6 +1609,7 @@ async fn run_connection_with<T>(
     mut commands: mpsc::UnboundedReceiver<BridgeInput>,
     sink: EventSink,
     cancellation: CancellationToken,
+    diagnostics: Arc<Diagnostics>,
 ) -> Result<(), Error>
 where
     T: ConnectTo<Client>,
@@ -1664,7 +1674,11 @@ where
             }
         });
     }
-    let mcp = McpManager::new(options.cwd.clone(), options.acp_mcp_providers.clone());
+    let mcp = McpManager::new(
+        options.cwd.clone(),
+        options.acp_mcp_providers.clone(),
+        diagnostics,
+    );
     let auth_terminal = AuthTerminalManager::new(sink.tx.clone());
     let prompt_lifecycle = Arc::new(PromptLifecycle::default());
 
@@ -5946,6 +5960,63 @@ mod tests {
             "title": format!("Session {session_id}"),
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn diagnostics_follow_agent_and_mcp_stderr_and_reset_on_disconnect() {
+        use crate::protocol::publication::Publication;
+        use crate::protocol::tree_stream::{client::Client, params::parse_stream_query};
+
+        let publication = Publication::default();
+        let feed = publication.lock().feed.clone();
+        let path = "/global/diagnostics";
+        let query = parse_stream_query("follow=/global/diagnostics").unwrap();
+        for generation in ["first", "restart"] {
+            let script = r#"
+                require("node:readline").createInterface({input:process.stdin}).once("line", data => {
+                    const {id} = JSON.parse(data);
+                    console.error(process.argv[1]);
+                    console.log(JSON.stringify({jsonrpc:"2.0", id,
+                        result:{protocolVersion:1,agentCapabilities:{mcpCapabilities:{acp:true}}}}));
+                    console.log(JSON.stringify({jsonrpc:"2.0", id:"connect",
+                        method:"mcp/connect", params:{serverId:"provider"}}));
+                });
+            "#;
+            let mut config = options(&["attyd", "--", "node", "-e", script, generation]);
+            config.acp_mcp_providers.push(crate::mcp_config::AcpMcpProvider {
+                name: "provider".into(),
+                server_id: "provider".into(),
+                command: "node".into(),
+                args: vec!["-e".into(), "console.error('warning'); process.stdin.resume()".into()],
+                env: vec![],
+            });
+            let (_commands, rx) = mpsc::unbounded_channel();
+            let (events, mut observed) = mpsc::unbounded_channel();
+            let cancel = CancellationToken::new();
+            let bridge = tokio::spawn(run_publishing(
+                Arc::new(config), rx, events, cancel.clone(), publication.clone(),
+            ));
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                assert_eq!(observed.recv().await, Some(BridgeEvent::Initialized));
+                let stream = feed.subscribe_tree(&query);
+                let mut client = Client::following(&[path]);
+                loop {
+                    client.apply(&stream.next().await.unwrap()).unwrap();
+                    if let Some(Value::Array(entries)) = client.value(path)
+                        && entries.len() >= 2
+                    {
+                        return entries.clone();
+                    }
+                }
+            }).await;
+            cancel.cancel();
+            tokio::time::timeout(Duration::from_secs(10), bridge).await.unwrap().unwrap();
+            let entries = result.unwrap();
+            assert_eq!(entries.len(), 2);
+            assert!(entries.contains(&json!({"source":"agent","text":generation,"truncated":false})));
+            assert!(entries.contains(&json!({"source":"mcp","text":"warning","truncated":false})));
+            assert_eq!(feed.with_tree(|tree| tree.get(path).unwrap().to_value()), json!([]));
+        }
     }
 
     #[tokio::test]

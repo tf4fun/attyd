@@ -124,6 +124,7 @@ class NotifyingOps extends OpsClient {
 }
 
 export interface WorkspaceState extends AppState {
+  diagnostics?: GlobalLive3["diagnostics"];
   /** The queued prompts of the shown session, in the order they are sent. */
   queue: QueueEntry[];
   queuePaused: boolean;
@@ -1180,6 +1181,7 @@ export class Workspace {
       cwd: live?.cwd ?? (route.kind === "project" ? route.cwd : ""),
       additionalDirectories: agent?.launch.additionalDirectories ?? [],
       mcpServers: agent?.launch.mcpServers ?? [],
+      diagnostics: global?.diagnostics,
       readOnly: agent?.launch.readOnly ?? false,
       initialized: agent?.initialize ?? undefined,
       authStatus,

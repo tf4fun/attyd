@@ -270,6 +270,7 @@ pub(super) fn summary(
 
 pub(super) fn global_base(registry: &SessionRegistry, agent: &AgentInfo) -> GlobalLive {
     GlobalLive {
+        diagnostics: Vec::new(),
         op: operation(&registry.scopes.global, &Scope::Global),
         interactions: interactions(registry, &Scope::Global),
         url_flows: url_flows(request_flows(registry, &Scope::Global)),

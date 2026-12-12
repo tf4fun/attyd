@@ -32,6 +32,8 @@
   "mcpServers_other": "{{count}} MCP servers",
   "signOutConfirm": "Sign out of this ACP Agent? Active sessions may behave differently afterward.",
   "capabilities": "Capabilities",
+  "diagnostics": "Diagnostics ({{count}})",
+  "diagnosticTruncated": "Truncated",
   "initializeResponse": "initialize response",
   "newSession": "New agent session",
   "switchSession": "Switch project session",

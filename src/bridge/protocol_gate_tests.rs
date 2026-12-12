@@ -215,6 +215,7 @@ impl Peer {
             EventSink { tx: events },
             cancellation.clone(),
             publication.clone(),
+            Arc::default(),
         ));
         let state = probe.await.unwrap();
         Self {

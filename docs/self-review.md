@@ -45,8 +45,6 @@ and a filesystem test asserts that a large valid context is preserved.
 
 ## 3. Out of scope or by design
 
-- **Diagnostics (plan step 19, protocol §4.7).** The protocol calls it "a later presentation
-  proposal, not part of the first milestone". Not implemented.
 - **A flow `ended` by the connection's end** stays in the final documents; nothing can dismiss it
   until the next connection, which starts without it (audit Q10). Zed keeps no such record.
 - **No separate button to close a session** (audit Q9): releasing an unneeded session already

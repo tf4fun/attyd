@@ -216,6 +216,25 @@ async fn a_changed_path_is_checked_after_the_pause_by_a_waiting_stream() {
     assert!(subscription.next_json().await.is_none());
 }
 
+#[test]
+fn diagnostics_survive_session_commits_but_not_connection_end() {
+    let handle = FeedHandle::new();
+    let mut registry = registry();
+    handle.commit(&registry, &agent(), 1);
+    let path = "/global/diagnostics";
+    let read = || handle.with_tree(|tree| tree.get(path).unwrap().to_value());
+    assert_eq!(read(), json!([]));
+    let entries = json!([{"source":"mcp","text":"warning","truncated":false}]);
+    handle.publish_diagnostics(Arc::new(super::super::tree::Spec::value(entries.clone())));
+    chunk(&mut registry, "next");
+    handle.commit(&registry, &agent(), 1);
+    assert_eq!(read(), entries);
+    handle.commit(&registry, &AgentInfo { phase: AgentPhase::Error, ..agent() }, 1);
+    assert_eq!(read(), json!([]));
+    handle.commit(&registry, &agent(), 1);
+    assert_eq!(read(), json!([]));
+}
+
 // --- /global/loadFailures (design §6.2) -----------------------------------------------
 
 fn failure(message: &str) -> End {

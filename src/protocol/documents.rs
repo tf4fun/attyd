@@ -251,10 +251,27 @@ pub(crate) struct SessionLive {
     pub closing: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum DiagnosticSource {
+    Agent,
+    Mcp,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct Diagnostic {
+    pub source: DiagnosticSource,
+    pub text: String,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GlobalLive {
+    pub diagnostics: Vec<Diagnostic>,
     pub op: Operation,
     pub interactions: BTreeMap<String, Interaction>,
     pub url_flows: BTreeMap<String, UrlFlow>,

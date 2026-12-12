@@ -142,9 +142,8 @@ Passing this client test does not replace the independent bridge fidelity tests.
 
 ### Diagnostics
 
-Diagnostics and their panels are optional follow-up work. Correct ACP transport and
-MCP relay behavior remain core client capabilities; displaying traffic or stderr is
-not required to prove them.
+[Step 19](acp-coverage.md#diagnostics) adds a bounded stderr disclosure. The
+historical comparison below does not require retaining MCP message traffic.
 
 | Capability | Stable v1 rc.5 | Experimental `991b053` | Status |
 | --- | --- | --- | --- |

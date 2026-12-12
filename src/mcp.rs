@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::mcp_config::AcpMcpProvider;
+use crate::protocol::{diagnostics::Diagnostics, documents::DiagnosticSource};
 
 type PendingResult = Result<Value, Error>;
 
@@ -23,6 +24,7 @@ struct PendingMcpRequest {
 
 #[derive(Clone)]
 pub struct McpManager {
+    diagnostics: Arc<Diagnostics>,
     cwd: std::path::PathBuf,
     providers: Arc<HashMap<String, AcpMcpProvider>>,
     connections: Arc<Mutex<HashMap<String, Arc<McpConnection>>>>,
@@ -42,8 +44,13 @@ struct McpConnection {
 }
 
 impl McpManager {
-    pub fn new(cwd: std::path::PathBuf, providers: Vec<AcpMcpProvider>) -> Self {
+    pub fn new(
+        cwd: std::path::PathBuf,
+        providers: Vec<AcpMcpProvider>,
+        diagnostics: Arc<Diagnostics>,
+    ) -> Self {
         Self {
+            diagnostics,
             cwd,
             providers: Arc::new(
                 providers
@@ -85,6 +92,8 @@ impl McpManager {
             command.env(&variable.name, &variable.value);
         }
         let mut child = command.spawn().map_err(|error| {
+            self.diagnostics
+                .record(DiagnosticSource::Mcp, "Could not start MCP server");
             Error::new(
                 -32000,
                 format!("could not start MCP server {}", provider.name),
@@ -99,20 +108,14 @@ impl McpManager {
             .stdout
             .take()
             .ok_or_else(|| Error::internal_error().data("MCP child did not provide stdout"))?;
+        let cancelled = CancellationToken::new();
         if let Some(stderr) = child.stderr.take() {
-            let name = provider.name.clone();
+            let diagnostics = self.diagnostics.clone();
+            let stop = cancelled.clone();
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr);
-                let mut chunk = Vec::new();
-                loop {
-                    chunk.clear();
-                    match reader.read_until(b'\n', &mut chunk).await {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            let text = String::from_utf8_lossy(&chunk);
-                            tracing::debug!(target: "attyd::mcp", "[MCP {name}] {}", text.trim_end());
-                        }
-                    }
+                tokio::select! {
+                    () = stop.cancelled() => {}
+                    () = diagnostics.capture(DiagnosticSource::Mcp, stderr) => {}
                 }
             });
         }
@@ -127,7 +130,7 @@ impl McpManager {
             closed: AtomicBool::new(false),
             announced: AtomicBool::new(false),
             kill: Mutex::new(Some(kill_tx)),
-            cancelled: CancellationToken::new(),
+            cancelled,
         });
         self.connections
             .lock()
@@ -374,6 +377,7 @@ impl McpManager {
                     return;
                 }
             };
+            manager.stderr(&connection, &reason.message);
             manager.terminate(&connection, reason).await;
         });
     }
@@ -556,6 +560,7 @@ impl McpManager {
     }
 
     fn stderr(&self, connection: &McpConnection, message: &str) {
+        self.diagnostics.record(DiagnosticSource::Mcp, message);
         tracing::debug!(target: "attyd::mcp", "[MCP {}] {message}", connection.provider.name);
     }
 }
@@ -643,7 +648,7 @@ mod tests {
 
     #[tokio::test]
     async fn isolates_unknown_connections_and_closes_empty_manager() {
-        let manager = McpManager::new(std::env::temp_dir(), Vec::new());
+        let manager = McpManager::new(std::env::temp_dir(), Vec::new(), Arc::default());
         let error = match manager.require("unknown").await {
             Ok(_) => panic!("unknown MCP connection unexpectedly resolved"),
             Err(error) => error,
