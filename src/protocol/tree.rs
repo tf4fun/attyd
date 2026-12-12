@@ -11,9 +11,7 @@
 //! pointer comparison, not a walk of its JSON.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
-#[cfg(test)]
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use branchsync_core::{DomainShape, Kind, Node as CoreNode, Spec as CoreSpec};
 use serde_json::{Map, Value};
@@ -25,6 +23,10 @@ use super::{AppendTail, Op};
 /// What a node holds (§4.2).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Spec {
+    /// Identity is a proof that the whole subtree is unchanged.
+    Shared(Arc<Spec>),
+    /// A nonempty history, whose final entry can stream independently.
+    History(Arc<[Spec]>, Box<Spec>),
     /// Any JSON, with the text positions it hashes through chains; it has no child nodes.
     Value(Arc<Value>, TextRule),
     /// Its own fields, and named child nodes.
@@ -80,8 +82,43 @@ impl DomainShape for Shape {
 }
 
 impl Shape {
-    fn lower(&mut self, path: &str, spec: &Spec) -> CoreSpec {
+    fn lower(&mut self, path: &str, spec: &Spec, old: Option<&Node>) -> CoreSpec {
         let (kind, rule, projection) = match spec {
+            Spec::Shared(shared) => {
+                if old
+                    .and_then(|n| n.index.shared.as_ref())
+                    .is_some_and(|s| Arc::ptr_eq(s, shared))
+                {
+                    return CoreSpec::Keep;
+                }
+                return self.lower(path, shared, old);
+            }
+            Spec::History(prefix, last) => {
+                let old = old.filter(|n| n.inner.kind() == Kind::List);
+                let key = prefix.len().to_string();
+                let tail = self.lower(
+                    &diff::child(path, &key),
+                    last,
+                    old.and_then(|n| n.child(&key)),
+                );
+                if old.is_some_and(|n| n.has_prefix(prefix)) {
+                    return CoreSpec::Last(Box::new(tail));
+                }
+                let items = prefix
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| self.lower(&diff::child(path, &i.to_string()), item, None))
+                    .chain([tail])
+                    .collect();
+                (Kind::List, TextRule::None, CoreSpec::List(items))
+            }
+            Spec::Value(value, _)
+                if old.is_some_and(|n| {
+                    n.inner.kind() == Kind::Value && Arc::ptr_eq(n.inner.own(), value)
+                }) =>
+            {
+                return CoreSpec::Keep;
+            }
             Spec::Value(value, rule) => (Kind::Value, *rule, CoreSpec::Value(value.clone())),
             Spec::List(items) => (
                 Kind::List,
@@ -90,13 +127,22 @@ impl Shape {
                     items
                         .iter()
                         .enumerate()
-                        .map(|(i, item)| self.lower(&diff::child(path, &i.to_string()), item))
+                        .map(|(i, item)| self.lower(&diff::child(path, &i.to_string()), item, None))
                         .collect(),
                 ),
             ),
             Spec::Object { children, .. } | Spec::Map(children) => {
-                let children =
-                    children.iter().map(|(k, v)| (k.clone(), self.lower(&diff::child(path, k), v))).collect();
+                let kind = if matches!(spec, Spec::Map(_)) { Kind::Map } else { Kind::Object };
+                let old = old.filter(|n| n.inner.kind() == kind);
+                let children = children
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            self.lower(&diff::child(path, k), v, old.and_then(|n| n.child(k))),
+                        )
+                    })
+                    .collect();
                 match spec {
                     Spec::Object { fields, .. } => {
                         (Kind::Object, TextRule::None, CoreSpec::Object { fields: fields.clone(), children })
@@ -124,10 +170,19 @@ pub(crate) struct Node {
 
 #[derive(Default)]
 struct Index {
+    shared: Option<Arc<Spec>>,
+    history: Option<Box<HistoryIndex>>,
     named: BTreeMap<String, Node>,
     items: Vec<Node>,
     rule: Option<TextRule>,
     text: TextHistory,
+}
+
+struct HistoryIndex {
+    prefix: Arc<[Spec]>,
+    nodes: Arc<[Node]>,
+    last: Node,
+    complete: OnceLock<Vec<Node>>,
 }
 
 #[derive(Default)]
@@ -143,13 +198,45 @@ pub(crate) struct PositionHistory {
 }
 
 impl Node {
+    fn has_prefix(&self, prefix: &Arc<[Spec]>) -> bool {
+        self.index
+            .history
+            .as_ref()
+            .is_some_and(|h| Arc::ptr_eq(&h.prefix, prefix))
+    }
+
     fn bind(inner: &Arc<CoreNode>, spec: &Spec, old: Option<&Self>) -> Self {
         if let Some(old) = old.filter(|o| Arc::ptr_eq(&o.inner, inner)) {
             return old.clone();
         }
-        let child = |k: &str, spec| Self::bind(&inner.children()[k], spec, old.and_then(|n| n.child(k)));
+        let child =
+            |k: &str, spec| Self::bind(inner.child(k).unwrap(), spec, old.and_then(|n| n.child(k)));
         let mut index = Index::default();
+        let spec = if let Spec::Shared(shared) = spec {
+            index.shared = Some(shared.clone());
+            shared.as_ref()
+        } else {
+            spec
+        };
         match spec {
+            Spec::Shared(_) => unreachable!("nested shared wrapper"),
+            Spec::History(prefix, last) => {
+                let nodes = if let Some(previous) = old.filter(|n| n.has_prefix(prefix)) {
+                    previous.index.history.as_ref().unwrap().nodes.clone()
+                } else {
+                    prefix
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| child(&i.to_string(), v))
+                        .collect()
+                };
+                index.history = Some(Box::new(HistoryIndex {
+                    prefix: prefix.clone(),
+                    nodes,
+                    last: child(&prefix.len().to_string(), last),
+                    complete: OnceLock::new(),
+                }));
+            }
             Spec::Object { children, .. } | Spec::Map(children) => {
                 index.named = children.iter().map(|(k, v)| (k.clone(), child(k, v))).collect();
             }
@@ -201,6 +288,16 @@ impl Node {
         (self.inner.kind() == Kind::Object).then(|| self.inner.own().get(name)).flatten()
     }
     pub(crate) fn items(&self) -> &[Node] {
+        if let Some(history) = &self.index.history {
+            return history.complete.get_or_init(|| {
+                history
+                    .nodes
+                    .iter()
+                    .chain([&history.last])
+                    .cloned()
+                    .collect()
+            });
+        }
         &self.index.items
     }
     pub(crate) fn child_names(&self) -> Vec<&str> {
@@ -208,8 +305,12 @@ impl Node {
     }
     pub(crate) fn child(&self, key: &str) -> Option<&Node> {
         if self.inner.kind() == Kind::List {
-            self.inner.children().get(key)?;
-            self.items().get(key.parse::<usize>().ok()?)
+            self.inner.child(key)?;
+            let i = key.parse::<usize>().ok()?;
+            if let Some(history) = &self.index.history {
+                return Some(history.nodes.get(i).unwrap_or(&history.last));
+            }
+            self.index.items.get(i)
         } else {
             self.index.named.get(key)
         }
@@ -272,18 +373,28 @@ fn changes(path: &str, old: &CoreNode, new: &CoreNode, ops: &mut Vec<Op>) {
     if std::ptr::eq(old, new) {
         return;
     }
+    if let Some(key) = new.shared_prefix(old) {
+        changes(
+            &diff::child(path, key),
+            old.child(key).unwrap(),
+            new.child(key).unwrap(),
+            ops,
+        );
+        return;
+    }
     let (before, after) = (old.children(), new.children());
     if old.kind() != new.kind() || (new.kind() == Kind::List && before.len() > after.len()) {
         ops.push(Op::Set { path: path.into(), value: new.document(None) });
         return;
     }
     if new.kind() == Kind::List {
-        for i in 0..before.len() {
-            let k = i.to_string();
-            let (prev, next) = (&before[&k], &after[&k]);
-            if !Arc::ptr_eq(prev, next) {
-                changes(&diff::child(path, &k), prev, next, ops);
-            }
+        let mut changed: Vec<_> = before
+            .iter()
+            .filter(|(k, prev)| !Arc::ptr_eq(prev, &after[*k]))
+            .collect();
+        changed.sort_unstable_by_key(|(k, _)| k.parse::<usize>().unwrap());
+        for (k, prev) in changed {
+            changes(&diff::child(path, k), prev, &after[k], ops);
         }
         if after.len() > before.len() {
             let values = (before.len()..after.len()).map(|i| after[&i.to_string()].document(None)).collect();
@@ -298,6 +409,9 @@ fn changes(path: &str, old: &CoreNode, new: &CoreNode, ops: &mut Vec<Op>) {
         ops.push(Op::Remove { path: diff::child(path, k) });
     }
     for (k, n) in after {
+        if before.get(k).is_some_and(|prev| Arc::ptr_eq(prev, n)) {
+            continue;
+        }
         let path = diff::child(path, k);
         match before.get(k) {
             Some(o) => changes(&path, o, n, ops),
@@ -317,7 +431,7 @@ impl Tree {
     pub(crate) fn new(instance: impl Into<String>) -> Self {
         let spec = Spec::Map(BTreeMap::new());
         let mut shape = Shape::default();
-        let empty = shape.lower("", &spec);
+        let empty = shape.lower("", &spec, None);
         let mut core = branchsync_core::Tree::from_spec(shape, &empty);
         core.instance = instance.into();
         core.rev = 0;
@@ -358,7 +472,7 @@ impl Tree {
         }
         let spec = Spec::Map(root);
         let mut shape = Shape::default();
-        let projection = shape.lower("", &spec);
+        let projection = shape.lower("", &spec, Some(&self.root));
         let mut core = self.core.clone();
         core.shape = Arc::new(shape);
         if !core.commit_spec(&projection) {

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 use uuid::Uuid;
 
@@ -17,8 +18,35 @@ use crate::session_state::{MirrorError, SessionState};
 /// The only map entry for a session: cloneable business data and non-cloneable
 /// external handles have the same lifetime, without another map.
 pub(crate) struct SessionEntry {
-    pub(crate) state: SessionState,
+    pub(crate) state: TrackedState,
     pub(crate) resources: SessionResources,
+}
+
+/// A stamp covers all ways of mutating the session, including direct field
+/// updates. A replacement with the same ID must never inherit an old stamp.
+pub(crate) struct TrackedState {
+    inner: SessionState,
+    stamp: Arc<()>,
+}
+
+impl TrackedState {
+    pub(crate) fn stamp(&self) -> &Arc<()> {
+        &self.stamp
+    }
+}
+
+impl std::ops::Deref for TrackedState {
+    type Target = SessionState;
+    fn deref(&self) -> &SessionState {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for TrackedState {
+    fn deref_mut(&mut self) -> &mut SessionState {
+        Arc::make_mut(&mut self.stamp);
+        &mut self.inner
+    }
 }
 
 pub(crate) struct SessionRef<'a> {
@@ -28,7 +56,10 @@ pub(crate) struct SessionRef<'a> {
 impl SessionEntry {
     pub(crate) fn new(state: SessionState) -> Self {
         Self {
-            state,
+            state: TrackedState {
+                inner: state,
+                stamp: Arc::default(),
+            },
             resources: SessionResources::default(),
         }
     }

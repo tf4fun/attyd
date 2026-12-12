@@ -26,7 +26,10 @@ pub(crate) fn held_sessions(registry: &SessionRegistry) -> Vec<String> {
         .collect()
 }
 
-fn held_live<'a>(registry: &'a SessionRegistry, session_id: &str) -> Option<&'a SessionLiveState> {
+pub(super) fn held_live<'a>(
+    registry: &'a SessionRegistry,
+    session_id: &str,
+) -> Option<&'a SessionLiveState> {
     registry
         .sessions
         .get(session_id)?
@@ -236,7 +239,7 @@ pub(crate) fn project_session_live(
     })
 }
 
-fn summary(
+pub(super) fn summary(
     registry: &SessionRegistry,
     session_id: &str,
     live: &SessionLiveState,
@@ -265,12 +268,20 @@ fn summary(
     }
 }
 
-pub(crate) fn project_global(registry: &SessionRegistry, agent: &AgentInfo) -> GlobalLive {
+pub(super) fn global_base(registry: &SessionRegistry, agent: &AgentInfo) -> GlobalLive {
     GlobalLive {
         op: operation(&registry.scopes.global, &Scope::Global),
         interactions: interactions(registry, &Scope::Global),
         url_flows: url_flows(request_flows(registry, &Scope::Global)),
         agent: agent.clone(),
+        sessions: BTreeMap::new(),
+        terminals: registry.scopes.login_terminals.clone(),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn project_global(registry: &SessionRegistry, agent: &AgentInfo) -> GlobalLive {
+    GlobalLive {
         sessions: held_sessions(registry)
             .into_iter()
             .filter_map(|session_id| {
@@ -279,7 +290,7 @@ pub(crate) fn project_global(registry: &SessionRegistry, agent: &AgentInfo) -> G
                 Some((session_id, summary))
             })
             .collect(),
-        terminals: registry.scopes.login_terminals.clone(),
+        ..global_base(registry, agent)
     }
 }
 

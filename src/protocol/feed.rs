@@ -18,7 +18,7 @@ use super::tree::{Committed, Tree};
 use super::tree_doc::{ErrorSummary, Projector};
 use super::tree_stream::params::{StreamQuery, session_of};
 use super::views::{self, View};
-use super::tree_stream::subscriber::Subscriber as TreeSubscriber;
+use super::tree_stream::subscriber::{Batch, Queued, Subscriber as TreeSubscriber};
 use super::tree_stream::wire::{End as TreeEnd, EndReason as TreeEndReason, Event as TreeEvent};
 use crate::session_registry::SessionRegistry;
 
@@ -136,6 +136,7 @@ impl Feed {
         id
     }
 
+    #[cfg(test)]
     pub(crate) fn next_tree(&mut self, id: SubscriptionId) -> Option<TreeEvent> {
         self.tree_subscribers.get_mut(&id)?.next()
     }
@@ -196,8 +197,9 @@ impl Feed {
 
     /// Queues a tree commit for the revision 4 streams that follow what it changed.
     fn publish_tree(&mut self, committed: &Committed, now: Instant, ends: &BTreeMap<String, TreeEnd>) {
+        let mut batch = Batch::default();
         for subscriber in self.tree_subscribers.values_mut() {
-            subscriber.publish_ended(&self.tree, committed, now, ends);
+            subscriber.publish_batch(&self.tree, committed, now, ends, &mut batch);
             if subscriber.over_budget() {
                 subscriber.coalesce(&self.tree);
             }
@@ -279,22 +281,9 @@ impl Feed {
                 _ => {}
             }
         }
-        // The directories of the sessions the tree holds now: one released in this commit is
-        // loaded again where the bridge knew it.
-        let known: Vec<(String, String)> = self
-            .tree
-            .get("/sessions")
-            .map(|sessions| {
-                sessions
-                    .child_names()
-                    .into_iter()
-                    .filter_map(|id| {
-                        let cwd = sessions.child(id)?.field("cwd")?.as_str()?.to_string();
-                        Some((id.to_string(), cwd))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // A map's own revision changes only when its keys change. Retain
+        // its old root cheaply and consult directories only on membership changes.
+        let known = self.tree.get("/sessions").cloned();
         let next = self.tree.rev() + 1;
         let root = self.projector.project(registry, agent, catalog_revision, next);
         let wanted = self.wanted_views(None, now);
@@ -304,10 +293,20 @@ impl Feed {
                 .map(|(session_id, end)| (session_id.clone(), tree_end(end)))
                 .collect();
             self.publish_tree(&committed, now, &ends);
-            for (session_id, cwd) in known {
-                if self.tree.get(&format!("/sessions/{}", super::tree::escape(&session_id))).is_none() {
-                    for subscriber in self.tree_subscribers.values_mut() {
-                        subscriber.remember_cwd(&session_id, &cwd);
+            if let Some(previous) = known
+                && let Some(current) = self.tree.get("/sessions")
+                && current.rev() == committed.rev
+            {
+                for id in previous.child_names() {
+                    if current.child(id).is_none()
+                        && let Some(cwd) = previous
+                            .child(id)
+                            .and_then(|n| n.field("cwd"))
+                            .and_then(Value::as_str)
+                    {
+                        for subscriber in self.tree_subscribers.values_mut() {
+                            subscriber.remember_cwd(id, cwd);
+                        }
                     }
                 }
             }
@@ -507,7 +506,16 @@ impl TreeSubscription {
     /// is closed and the queue is drained.
     #[cfg(test)]
     pub(crate) async fn next_json(&self) -> Option<String> {
-        self.next_event().await.map(|event| serde_json::to_string(&event).expect("an event serializes"))
+        let queued = self.next_queued().await?;
+        if let Some((bytes, _)) = &queued.frame {
+            return Some(
+                std::str::from_utf8(&bytes[5..bytes.len() - 2])
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+        // The gate also observes one-shot reads, which have no SSE frame.
+        Some(serde_json::to_string(&queued.into_event()).unwrap())
     }
 
     #[cfg(test)]
@@ -521,6 +529,14 @@ impl TreeSubscription {
     }
 
     pub(crate) async fn next_event(&self) -> Option<TreeEvent> {
+        self.next_queued().await.map(Queued::into_event)
+    }
+
+    pub(crate) async fn next_frame(&self) -> Option<(axum::body::Bytes, bool)> {
+        self.next_queued().await?.frame.clone()
+    }
+
+    async fn next_queued(&self) -> Option<Arc<Queued>> {
         let handle = &self.0.handle;
         loop {
             // Register before checking the queue so a concurrent commit cannot be missed.
@@ -532,7 +548,11 @@ impl TreeSubscription {
                 if feed.checkpoints(Instant::now()) {
                     handle.0.ready.notify_waiters();
                 }
-                if let Some(event) = feed.next_tree(self.0.id) {
+                if let Some(event) = feed
+                    .tree_subscribers
+                    .get_mut(&self.0.id)
+                    .and_then(TreeSubscriber::pop)
+                {
                     return Some(event);
                 }
                 // Check closure while the empty queue is still locked. Otherwise a final

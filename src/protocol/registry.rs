@@ -618,7 +618,8 @@ impl SessionRegistry {
     /// next connection runs, and keeps its log (protocol S6, §5.4).
     pub(crate) fn wait_for_next_connection(&mut self, session_id: &str) -> Option<WaitingSession> {
         let entry = self.sessions.get_mut(session_id)?;
-        let live = entry.state.live.as_mut()?;
+        let state = &mut *entry.state;
+        let live = state.live.as_mut()?;
         live.op = OpSlot::running(
             OperationKind::Load,
             json!({ "cwd": live.cwd.to_string_lossy() }),
@@ -627,9 +628,9 @@ impl SessionRegistry {
             session_id: session_id.to_string(),
             cwd: live.cwd.clone(),
             controls: live.controls.clone(),
-            timeline: entry.state.timeline.clone(),
-            history: entry.state.history,
-            timeline_epoch: entry.state.timeline_epoch.clone(),
+            timeline: state.timeline.clone(),
+            history: state.history,
+            timeline_epoch: state.timeline_epoch.clone(),
             op: live.op.clone(),
         })
     }

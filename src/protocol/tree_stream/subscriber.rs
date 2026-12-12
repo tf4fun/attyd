@@ -1,7 +1,10 @@
 //! What a stream of the revision 4 feed has yet to write (design §6.2): the first event, then
 //! one event per commit that changed a followed path.
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
+use axum::body::Bytes;
+use branchsync_core::wire::Limits;
 use tokio::time::Instant;
 
 use super::super::Op;
@@ -15,11 +18,46 @@ use super::windowed_ops::windowed;
 use super::QUEUE_BUDGET;
 use super::wire::{Change, Check, End, EndReason, Event};
 
-/// A queued event and the bytes it counts against the budget.
-struct Queued {
-    event: Event,
+// Bytes is the HTTP body's reference-counted immutable buffer. Only polling
+// needs the typed body; SSE keeps just the delivery receipts alongside it.
+pub(crate) struct Queued {
+    pub frame: Option<(Bytes, bool)>,
+    event: Option<Event>,
     counted: usize,
+    hello: bool,
+    receipts: Vec<(String, Receipt)>,
 }
+
+enum Receipt {
+    Snapshot(u64),
+    Ops(u64),
+    End(End),
+}
+
+impl Queued {
+    pub(crate) fn into_event(self: Arc<Self>) -> Event {
+        #[cfg(test)]
+        if Arc::strong_count(&self) > 1 {
+            return self.event.clone().unwrap();
+        }
+        Arc::into_inner(self)
+            .expect("a private read")
+            .event
+            .unwrap()
+    }
+}
+
+// The cache lives for exactly one commit. Written versions and deadlines are
+// per-reader; only queued versions determine the next delta.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Cut {
+    paths: Vec<(String, Option<usize>, Option<u64>)>,
+    max_event: usize,
+    profile: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Batch(BTreeMap<Cut, Option<Arc<Queued>>>);
 
 /// What the stream holds on behalf of the subscriber for one followed path.
 struct PathState {
@@ -52,7 +90,8 @@ fn fixed_end(tree: &Tree, path: &str) -> Option<End> {
 pub(crate) struct Subscriber {
     paths: BTreeMap<String, PathState>,
     cwd: BTreeMap<String, String>,
-    queue: VecDeque<Queued>,
+    queue: VecDeque<Arc<Queued>>,
+    limits: Option<Limits>,
     /// The bytes of the queued events that carry ops. Snapshots are bounded by the tree and
     /// do not count: coalescing them again would only build the same snapshots anew.
     queued_bytes: usize,
@@ -142,6 +181,7 @@ impl Subscriber {
             paths,
             cwd: query.cwd.clone(),
             queue: VecDeque::new(),
+            limits: (!reading).then(|| query.limits()),
             queued_bytes: 0,
             instance_written: false,
             pacer: Pacer::new(
@@ -153,21 +193,46 @@ impl Subscriber {
         subscriber
     }
 
-    fn push(&mut self, event: Event) {
-        // Only an event with ops counts: the rest is snapshots, ends and checks.
-        let has_ops = event
+    fn encode(&self, event: Event) -> Arc<Queued> {
+        let receipts: Vec<_> = event
             .changes
             .iter()
             .flatten()
-            .any(|change| matches!(change, Change::Ops { .. }));
-        let counted = if has_ops {
-            // Count the envelope without allocating an encoded copy.
-            branchsync_core::wire::bounded(&event, 0, false).unwrap_err()
-        } else {
-            0
-        };
-        self.queued_bytes += counted;
-        self.queue.push_back(Queued { event, counted });
+            .map(|change| {
+                let receipt = match change {
+                    Change::Snapshot { snapshot, .. } => Receipt::Snapshot(snapshot.at),
+                    Change::Ops { .. } => Receipt::Ops(event.rev),
+                    Change::End { end, .. } => Receipt::End(end.clone()),
+                };
+                (change.path().to_owned(), receipt)
+            })
+            .collect();
+        let mut counted = 0;
+        let frame = self.limits.as_ref().map(|limits| {
+            let (bytes, overflow) = event.frame(limits);
+            if receipts.iter().any(|(_, r)| matches!(r, Receipt::Ops(_))) {
+                // Charge the original cut even if the bounded writer returned
+                // a short marker. A slow stream may still coalesce this cut.
+                counted = overflow.unwrap_or(bytes.len());
+            }
+            (Bytes::from(bytes), overflow.is_some())
+        });
+        Arc::new(Queued {
+            hello: event.instance.is_some(),
+            event: (cfg!(test) || frame.is_none()).then_some(event),
+            frame,
+            counted,
+            receipts,
+        })
+    }
+
+    fn push(&mut self, event: Event) {
+        self.enqueue(self.encode(event));
+    }
+
+    fn enqueue(&mut self, queued: Arc<Queued>) {
+        self.queued_bytes += queued.counted;
+        self.queue.push_back(queued);
     }
 
     /// The paths followed and the directory given for the load of the session each is under.
@@ -209,6 +274,7 @@ impl Subscriber {
 
     /// `publish_at`, with the sessions that ended in this commit and why: a followed path of
     /// such a session that is gone ends with that reason instead of `absent`.
+    #[cfg(test)]
     pub(crate) fn publish_ended(
         &mut self,
         tree: &Tree,
@@ -216,8 +282,72 @@ impl Subscriber {
         now: Instant,
         ended: &BTreeMap<String, End>,
     ) {
+        self.publish_batch(tree, committed, now, ended, &mut Batch::default());
+    }
+
+    pub(crate) fn publish_batch(
+        &mut self,
+        tree: &Tree,
+        committed: &Committed,
+        now: Instant,
+        ended: &BTreeMap<String, End>,
+        batch: &mut Batch,
+    ) {
+        let Some(limits) = &self.limits else { return };
+        let key = Cut {
+            paths: self
+                .paths
+                .iter()
+                .filter(|(_, state)| !state.over)
+                .map(|(path, state)| (path.clone(), state.window, state.queued))
+                .collect(),
+            max_event: limits.max_event,
+            profile: limits.profile.clone(),
+        };
+        let Some(queued) = batch
+            .0
+            .entry(key)
+            .or_insert_with(|| {
+                self.delta(tree, committed, ended)
+                    .map(|event| self.encode(event))
+            })
+            .clone()
+        else {
+            return;
+        };
+        for (path, receipt) in &queued.receipts {
+            let state = self.paths.get_mut(path).unwrap();
+            match receipt {
+                Receipt::Ops(at) => {
+                    state.queued = Some(*at);
+                    self.pacer.changed(path, now.into_std());
+                }
+                Receipt::Snapshot(at) => {
+                    state.queued = Some(*at);
+                    state.present = true;
+                    state.demand = true;
+                    self.pacer.settled(path);
+                }
+                Receipt::End(end) => {
+                    state.present = false;
+                    state.queued = None;
+                    state.over = end.r#final;
+                    state.demand = end.reason == EndReason::Absent;
+                    self.pacer.settled(path);
+                }
+            }
+        }
+        self.enqueue(queued);
+    }
+
+    fn delta(
+        &self,
+        tree: &Tree,
+        committed: &Committed,
+        ended: &BTreeMap<String, End>,
+    ) -> Option<Event> {
         let mut changes = Vec::new();
-        for (path, state) in &mut self.paths {
+        for (path, state) in &self.paths {
             if state.over {
                 continue;
             }
@@ -225,7 +355,6 @@ impl Subscriber {
             if !state.present
                 && let Some(end) = fixed_end(tree, path)
             {
-                state.over = true;
                 changes.push(Change::End { path: path.clone(), end });
                 continue;
             }
@@ -247,24 +376,13 @@ impl Subscriber {
             if replaced || appeared || !state.present {
                 match snapshot_windowed(tree, path, state.queued, state.window) {
                     Some(snapshot) => {
-                        state.queued = Some(snapshot.at);
-                        state.present = true;
-                        state.demand = true;
-                        // A snapshot carries the hash of its subtree.
-                        self.pacer.settled(path);
                         changes.push(Change::Snapshot { path: path.clone(), snapshot });
                     }
                     None if state.present => {
-                        state.present = false;
-                        state.queued = None;
-                        self.pacer.settled(path);
                         let fixed = fixed_end(tree, path);
-                        state.over = fixed.is_some();
                         let end = fixed
                             .or_else(|| session_of(path).and_then(|session_id| ended.get(&session_id).cloned()))
                             .unwrap_or(End { reason: EndReason::Absent, error: None, r#final: false });
-                        // An end for a reason is no reason to ask for the session again.
-                        state.demand = end.reason == EndReason::Absent;
                         changes.push(Change::End { path: path.clone(), end });
                     }
                     None => {}
@@ -272,8 +390,6 @@ impl Subscriber {
                 continue;
             }
             let from = state.queued.expect("a present path has a version");
-            state.queued = Some(committed.rev);
-            self.pacer.changed(path, now.into_std());
             let ops: Vec<Op> = match state.window {
                 Some(bytes) => {
                     let mut replaced = std::collections::BTreeSet::new();
@@ -287,14 +403,12 @@ impl Subscriber {
             };
             changes.push(Change::Ops { path: path.clone(), from, ops });
         }
-        if !changes.is_empty() {
-            self.push(Event {
+        (!changes.is_empty()).then_some(Event {
                 instance: None,
                 rev: committed.rev,
                 changes: Some(changes),
                 check: None,
-            });
-        }
+        })
     }
 
     /// Queues the checkpoints due at `now`, one event for all the paths: each states the path
@@ -350,20 +464,24 @@ impl Subscriber {
     }
 
     /// The next event to write; it advances what the client is known to hold.
+    #[cfg(test)]
     pub(crate) fn next(&mut self) -> Option<Event> {
-        let Queued { event, counted } = self.queue.pop_front()?;
-        self.queued_bytes -= counted;
-        self.instance_written |= event.instance.is_some();
-        for change in event.changes.iter().flatten() {
-            if let Some(state) = self.paths.get_mut(change.path()) {
-                state.written = match change {
-                    Change::Snapshot { snapshot, .. } => Some(snapshot.at),
-                    Change::Ops { .. } => Some(event.rev),
-                    Change::End { .. } => None,
+        self.pop().map(Queued::into_event)
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<Arc<Queued>> {
+        let queued = self.queue.pop_front()?;
+        self.queued_bytes -= queued.counted;
+        self.instance_written |= queued.hello;
+        for (path, receipt) in &queued.receipts {
+            if let Some(state) = self.paths.get_mut(path) {
+                state.written = match receipt {
+                    Receipt::Snapshot(at) | Receipt::Ops(at) => Some(*at),
+                    Receipt::End(_) => None,
                 };
             }
         }
-        Some(event)
+        Some(queued)
     }
 
     /// Whether the events queued exceed the budget.
@@ -380,13 +498,13 @@ impl Subscriber {
         // is gone.
         let mut queued_ends: BTreeMap<String, End> = BTreeMap::new();
         for queued in &self.queue {
-            for change in queued.event.changes.iter().flatten() {
-                match change {
-                    Change::End { path, end } => {
+            for (path, receipt) in &queued.receipts {
+                match receipt {
+                    Receipt::End(end) => {
                         queued_ends.insert(path.clone(), end.clone());
                     }
-                    other => {
-                        queued_ends.remove(other.path());
+                    _ => {
+                        queued_ends.remove(path);
                     }
                 }
             }
@@ -438,7 +556,12 @@ impl Subscriber {
     /// The event at the head of the queue.
     #[cfg(test)]
     pub(crate) fn peek_first(&self) -> &Event {
-        &self.queue.front().expect("an event is queued").event
+        self.queue
+            .front()
+            .expect("an event is queued")
+            .event
+            .as_ref()
+            .unwrap()
     }
 
     #[cfg(test)]

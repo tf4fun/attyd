@@ -152,12 +152,10 @@ pub(crate) struct SessionSummary<'a> {
 }
 
 /// `/global`.
-fn global(registry: &SessionRegistry, agent: &AgentInfo, sessions: &BTreeMap<String, Memo>) -> Spec {
-    let live = project::project_global(registry, agent);
+fn global(registry: &SessionRegistry, agent: &AgentInfo, summaries: Arc<Spec>) -> Spec {
+    let live = project::global_base(registry, agent);
     let mut children = common(&live.op, &live.interactions, &live.url_flows);
-    children.push(("sessions", Spec::map(live.sessions.iter().map(|(id, live)| {
-        (id.clone(), value(SessionSummary { live, activity_rev: sessions[id].activity_rev }))
-    }))));
+    children.push(("sessions", Spec::Shared(summaries)));
     children.push(("terminals", terminals(&live.terminals)));
     Spec::object(fields(json!({ "agent": live.agent })), children)
 }
@@ -279,6 +277,7 @@ pub(crate) const LOAD_FAILURES: usize = 64;
 #[derive(Default)]
 pub(crate) struct Projector {
     sessions: BTreeMap<String, Memo>,
+    summaries: Option<Arc<Spec>>,
     /// The last failed loads, oldest first, with the whole error. A stream's `end` carries only
     /// its summary; a client that shows the message reads it here.
     failures: std::collections::VecDeque<(String, ProtocolError)>,
@@ -290,6 +289,13 @@ pub(crate) struct Projector {
 #[cfg_attr(test, derive(Clone))]
 #[derive(Default)]
 struct Memo {
+    stamp: Option<Arc<()>>,
+    spec: Option<Arc<Spec>>,
+    summary: Option<Spec>,
+    prefix: Option<Arc<()>>,
+    earlier: Arc<[Spec]>,
+    turn_spec: Option<Arc<Spec>>,
+    prompt_spec: Option<Arc<Spec>>,
     activity_rev: u64,
     last_op: Option<Spec>,
     entries: Vec<PublishedEntry>,
@@ -418,32 +424,82 @@ impl Projector {
         catalog_revision: u64,
         next_rev: u64,
     ) -> BTreeMap<String, Spec> {
-        let held = project::held_sessions(registry);
-        self.sessions.retain(|id, _| held.contains(id));
-        self.logs.retain(|target, _| match target.strip_prefix("sessions/") {
-            Some(id) => held.iter().any(|held| held == id),
-            None => true,
+        self.sessions.retain(|id, _| {
+            if project::held_live(registry, id).is_some() {
+                return true;
+            }
+            self.summaries = None;
+            self.logs.remove(&format!("sessions/{id}"));
+            false
         });
         for (target, scope) in [("global", Scope::Global), ("catalog", Scope::Catalog)] {
             if let Some((operation, _)) = project::shown_operation(registry, &scope) {
                 self.observe(target, &operation, next_rev);
             }
         }
-        for id in &held {
+        // Occupation and request-scoped interactions can change a projection
+        // without mutating its session. Only their participants bypass the
+        // local stamp, including once on the transition back to independent.
+        let mut linked = std::collections::BTreeSet::new();
+        linked.extend(registry.scopes.occupied.keys());
+        for scope in registry
+            .scopes
+            .occupied
+            .values()
+            .chain(registry.scopes.joined.values().map(|joined| &joined.scope))
+            .chain(registry.scopes.flow_scopes.values())
+        {
+            if let Scope::Session(id) = scope {
+                linked.insert(id);
+            }
+        }
+        for (id, entry) in &registry.sessions {
+            let Some(live) = project::held_live(registry, id) else {
+                continue;
+            };
+            let stamp = (!linked.contains(id)).then(|| entry.state.stamp());
+            if let Some((previous, current)) = self
+                .sessions
+                .get(id)
+                .and_then(|m| m.stamp.as_ref())
+                .zip(stamp)
+                && Arc::ptr_eq(previous, current)
+            {
+                continue;
+            }
             if let Some((operation, _)) = project::shown_operation(registry, &Scope::Session(id.clone())) {
                 self.observe(&format!("sessions/{id}"), &operation, next_rev);
             }
+            let spec = self
+                .session_with_history(registry, id, next_rev)
+                .expect("held session");
+            let memo = self.sessions.get_mut(id).unwrap();
+            memo.stamp = stamp.cloned();
+            memo.spec = Some(Arc::new(spec));
+            let summary = project::summary(registry, id, live);
+            let published = value(SessionSummary {
+                live: &summary,
+                activity_rev: memo.activity_rev,
+            });
+            if memo.summary.as_ref() != Some(&published) {
+                memo.summary = Some(published);
+                self.summaries = None;
+            }
         }
-        // A session held again has no failure to explain.
-        self.failures.retain(|(id, _)| !held.contains(id));
-        let sessions: Vec<(String, Spec)> = held
-            .into_iter()
-            .filter_map(|id| {
-                let spec = self.session_with_history(registry, &id, next_rev)?;
-                Some((id, spec))
-            })
-            .collect();
-        let mut global = global(registry, agent, &self.sessions);
+        self.failures
+            .retain(|(id, _)| !self.sessions.contains_key(id));
+        let sessions = self.sessions.iter().map(|(id, memo)| {
+            (
+                id.clone(),
+                Spec::Shared(memo.spec.as_ref().unwrap().clone()),
+            )
+        });
+        let summaries = self.summaries.get_or_insert_with(|| {
+            Arc::new(Spec::map(self.sessions.iter().map(|(id, memo)| {
+                (id.clone(), memo.summary.as_ref().unwrap().clone())
+            })))
+        });
+        let mut global = global(registry, agent, summaries.clone());
         if let Spec::Object { children, .. } = &mut global {
             children.insert("loadFailures".into(), self.load_failures());
             children.insert("ops".into(), self.ops("global"));
@@ -484,6 +540,7 @@ impl Projector {
             memo.activity_rev = next_rev;
         }
         if memo.timeline != state.timeline_epoch {
+            memo.prefix = None;
             memo.history_rev = next_rev;
             memo.timeline = state.timeline_epoch.clone();
         }
@@ -499,7 +556,16 @@ impl Projector {
                 for removed in cache.drain(source.len().min(cache.len())..) {
                     memo.attachments.release(&removed.attachments);
                 }
-                for (position, entry) in source.iter().enumerate() {
+                let stable = memo
+                    .prefix
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, timeline.prefix()));
+                let start = if stable {
+                    source.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                for (position, entry) in source.iter().enumerate().skip(start) {
                     match cache.get(position) {
                         Some(cached) if Arc::ptr_eq(&cached.source, entry) => {}
                         _ => {
@@ -518,18 +584,41 @@ impl Projector {
                         }
                     }
                 }
-                children.insert(
-                    "entries".into(),
-                    Spec::List(cache.iter().map(|entry| Spec::text_value(Arc::clone(&entry.value), TextRule::Entry)).collect()),
-                );
+                let item =
+                    |entry: &PublishedEntry| Spec::text_value(entry.value.clone(), TextRule::Entry);
+                if !stable {
+                    memo.prefix = Some(timeline.prefix().clone());
+                    memo.earlier = cache[..cache.len().saturating_sub(1)]
+                        .iter()
+                        .map(item)
+                        .collect();
+                    let turns = turn_heads(timeline, memo.history_rev);
+                    memo.turn_spec = Some(Arc::new(Spec::List(reuse(&mut memo.turns, &turns))));
+                    memo.prompt_spec = Some(Arc::new(Spec::List(reuse(
+                        &mut memo.prompts,
+                        timeline.prompts(),
+                    ))));
+                }
+                let entries = match cache.last() {
+                    Some(last) => Spec::History(memo.earlier.clone(), Box::new(item(last))),
+                    None => Spec::List(Vec::new()),
+                };
+                children.insert("entries".into(), entries);
                 children.insert(
                     "turns".into(),
-                    Spec::List(reuse(&mut memo.turns, &turn_heads(timeline, memo.history_rev))),
+                    Spec::Shared(memo.turn_spec.as_ref().unwrap().clone()),
                 );
-                children.insert("prompts".into(), Spec::List(reuse(&mut memo.prompts, timeline.prompts())));
+                children.insert(
+                    "prompts".into(),
+                    Spec::Shared(memo.prompt_spec.as_ref().unwrap().clone()),
+                );
             }
             None => {
                 cache.clear();
+                memo.prefix = None;
+                memo.earlier = Arc::default();
+                memo.turn_spec = None;
+                memo.prompt_spec = None;
                 memo.attachments = AttachmentIndex::default();
                 memo.turns.clear();
                 memo.prompts.clear();

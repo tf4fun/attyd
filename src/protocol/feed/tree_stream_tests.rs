@@ -48,6 +48,44 @@ fn query(text: &str) -> StreamQuery {
     parse_stream_query(text).unwrap()
 }
 
+#[test]
+fn only_matching_streams_share_a_frame_and_overflow_is_local() {
+    use crate::protocol::tree_stream::wire::ENCODINGS;
+    let mut feed = Feed::new();
+    let mut registry = registry();
+    chunk(&mut registry, "hi");
+    feed.commit(&registry, &agent(), 1);
+    let paths = "follow=/sessions/s/entries";
+    let ids = [
+        "",
+        "&quietMs=20",
+        "&profile=stream",
+        "&maxEvent=1024",
+        "&window=/sessions/s/entries:128",
+    ]
+    .map(|extra| {
+        let id = feed.subscribe_tree(&query(&format!("{paths}{extra}")));
+        feed.next_tree(id).unwrap();
+        id
+    });
+    ENCODINGS.set(0);
+    chunk(&mut registry, &"z".repeat(4096));
+    feed.commit(&registry, &agent(), 1);
+    let frames = ids.map(|id| feed.tree_subscribers.get_mut(&id).unwrap().pop().unwrap());
+    assert_eq!(ENCODINGS.get(), 4);
+    assert!(Arc::ptr_eq(&frames[0], &frames[1]));
+    assert!(!Arc::ptr_eq(&frames[0], &frames[2]));
+    let (large, false) = frames[0].frame.as_ref().unwrap() else {
+        panic!()
+    };
+    let (small, true) = frames[3].frame.as_ref().unwrap() else {
+        panic!()
+    };
+    let overflow: Value = serde_json::from_slice(&small[5..small.len() - 2]).unwrap();
+    assert_eq!(overflow["overflow"]["bytes"], large.len());
+    assert_ne!(frames[4].frame, frames[0].frame);
+}
+
 /// Everything queued for `id`, applied to `client`.
 fn pump(feed: &mut Feed, id: SubscriptionId, client: &mut Client) -> usize {
     let mut events = 0;

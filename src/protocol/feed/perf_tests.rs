@@ -1,5 +1,5 @@
-//! Opt-in measurements of the complete production publication path. The reducer, fixture
-//! construction, assertions and subscriber consumption run outside the measured commit.
+//! Publication measurements. The scaling regression includes draining the wire
+//! frames. The opt-in long-session benchmark times the commit alone.
 use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant as Clock;
@@ -16,6 +16,90 @@ use crate::session_registry::SessionRegistry;
 use crate::test_allocations::measure_allocations;
 
 const OUTPUT: &str = "/views/s/output/latest";
+
+#[test]
+fn publication_scaling() {
+    use crate::protocol::tree_stream::wire::ENCODINGS;
+    let agent = AgentInfo {
+        phase: AgentPhase::Ready,
+        error: None,
+        launch: AgentLaunch::default(),
+        initialize: None,
+        authenticated_method_id: None,
+    };
+    let mut results = Vec::new();
+    for (idle, turns, followers) in [(0, 1, 0), (64, 1, 0), (0, 500, 0), (0, 1, 1), (0, 1, 32)] {
+        let mut registry = SessionRegistry::new("epoch");
+        for i in 0..=idle {
+            let id = format!("s{i}");
+            registry
+                .open_new("epoch", &id, "/work", json!({"sessionId":id}))
+                .unwrap();
+            let timeline = Arc::make_mut(
+                registry
+                    .sessions
+                    .get_mut(&id)
+                    .unwrap()
+                    .state
+                    .timeline
+                    .as_mut()
+                    .unwrap(),
+            );
+            for n in 0..if i == 0 { turns } else { 16 } {
+                timeline.begin_prompt(&[json!({"type":"text","text":"question"})]);
+                timeline.reduce(&json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}), None);
+                if n + 1 < turns {
+                    timeline.end_prompt(PromptEnd::Response(json!({})));
+                }
+            }
+        }
+        let mut feed = Feed::new();
+        let now = Instant::now();
+        feed.commit_at(&registry, &agent, 1, now);
+        let query = parse_stream_query("follow=/sessions/s0").unwrap();
+        let ids: Vec<_> = (0..followers)
+            .map(|_| {
+                let id = feed.subscribe_tree(&query);
+                feed.next_tree(id).unwrap();
+                id
+            })
+            .collect();
+        let update = json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"x".repeat(4096)}});
+        let mut samples = Vec::new();
+        for _ in 0..15 {
+            registry
+                .append_session_update("s0", update.clone())
+                .unwrap();
+            ENCODINGS.set(0);
+            let (elapsed, stats) = measure_allocations(|| {
+                let start = Clock::now();
+                feed.commit_at(&registry, &agent, 1, now);
+                let mut first = None;
+                for &id in &ids {
+                    let event = feed.tree_subscribers.get_mut(&id).unwrap().pop().unwrap();
+                    let (bytes, overflow) = event.frame.clone().unwrap();
+                    assert!(!overflow);
+                    assert_eq!(*first.get_or_insert(bytes.as_ptr()), bytes.as_ptr());
+                    black_box(bytes);
+                }
+                start.elapsed()
+            });
+            samples.push((elapsed, stats, ENCODINGS.get()));
+        }
+        samples.sort_by_key(|s| s.0);
+        let (elapsed, stats, encodes) = samples[7];
+        eprintln!(
+            "publication idle={idle} turns={turns} subscribers={followers} median_us={} bytes={} calls={} encodes={encodes}",
+            elapsed.as_micros(),
+            stats.requested_bytes,
+            stats.allocation_calls
+        );
+        results.push((stats.allocation_calls, encodes));
+    }
+    assert_eq!((results[3].1, results[4].1), (1, 1));
+    assert!(results[1].0 < results[0].0 + 1500);
+    assert!(results[2].0 < results[0].0 + 100);
+}
 
 // BEGIN BENCH FEED ADAPTER
 fn new_feed() -> Feed {
