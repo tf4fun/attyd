@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AgentAuthCard, AgentAuthControls } from "./components/acp/agent-auth";
+import { Diagnostics } from "./components/acp/diagnostics";
 import { Conversation } from "./components/acp/conversation";
 import { ElicitationCard, ExternalFlowCard } from "./components/acp/elicitation";
 import { PermissionCard } from "./components/acp/permission";
@@ -680,6 +681,7 @@ export default function App() {
             }}
           />
         ) : null}
+        <Diagnostics entries={state.diagnostics} />
         {state.initialized ? (
           <details className="sidebar-details">
             <summary><Settings2 size={13} /> {t("capabilities")} <ChevronDown size={12} /></summary>

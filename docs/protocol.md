@@ -121,6 +121,7 @@ Shape (`·` marks a node, indentation children):
     · ops                       list of value OpRecord (§6.6)
     · sessions                  map sessionId → value SessionSummary
     · loadFailures              map sessionId → value ProtocolError (§5.2)
+    · diagnostics               value: Diagnostic[] (§4.7)
     · terminals                 map → value LoginTerminal
     · interactions              map → value Interaction
     · urlFlows                  map → value UrlFlow
@@ -402,7 +403,7 @@ interface GlobalFields {              // the own fields of /global
 }
 // its nodes: the common ones, `sessions` (SessionSummary by session ID, for the sessions the
 // bridge holds), `terminals` (LoginTerminal by operation ID), `loadFailures` (§5.2) and
-// optionally `diagnostics` (§4.7)
+// `diagnostics` (§4.7)
 
 interface SessionSummary {
   activityRev: number;                         // latest session activity revision
@@ -535,25 +536,29 @@ connection ends.
 
 ### 4.7 Diagnostics
 
-A later presentation proposal, not part of the first milestone (plan step 19). If
-adopted, `diagnostics` is one bounded part of `global.live`: the Agent stderr tail and
-the last 200 relayed MCP-over-ACP messages, in memory only and interpreted by nothing.
+`/global/diagnostics` is a single value node, an array ordered oldest first.
+Read it with `GET /bs/v1/nodes/global/diagnostics` or follow it on the stream.
 
 ```ts
-interface Diagnostics {
-  agentStderr: { output: string; truncated: boolean };
-  mcp: {
-    connections: Record<string, { serverId: string; name: string }>;
-    activity: Array<{
-      direction: "toAgent" | "fromAgent"; connectionId: string; method: string;
-      kind: "request" | "notification" | "response";
-      params?: unknown; result?: unknown; error?: { code: number; message: string; data?: unknown };
-    }>;
-    truncated: boolean;
-  };
+interface Diagnostic {
+  source: "agent" | "mcp";
+  text: string;
+  truncated: boolean;
 }
 ```
 
+The local Agent and bridged MCP children contribute nonempty stderr fragments
+(split at newlines within each fixed-size read, decoded with replacement).
+MCP startup, exit and routing diagnostics may also appear. The bridge does not
+record relay payloads as a message log. `truncated` marks clipping of this
+fragment at a UTF-8 boundary within 512 bytes. Evict oldest entries until both
+limits hold: 64 entries and 16 KiB of text. The count is the retained count.
+
+This is best-effort, connection-local memory. Publications coalesce bursts; a
+browser disconnect does not clear the tail. The final Agent disconnect commit
+clears it to `[]`, and a restart has fresh writers. It never enters device views,
+session history, or operation results. Clients with global read access can see
+the stderr text; the browser shows it as plain text under Agent settings.
 
 ## 5. Stream
 

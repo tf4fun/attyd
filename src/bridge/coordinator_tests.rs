@@ -25,7 +25,7 @@ fn setup() -> (
     (
         AgentContext {
             state,
-            mcp: McpManager::new(PathBuf::from("/workspace"), Vec::new()),
+            mcp: McpManager::new(PathBuf::from("/workspace"), Vec::new(), Arc::default()),
             sink,
             terminals: None,
             filesystem: None,

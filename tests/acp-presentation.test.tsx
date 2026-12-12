@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionActionDialog } from "../web/src/components/acp/session-action-dialog";
 import { ContentBlockView } from "../web/src/components/acp/content-block";
 import { Conversation } from "../web/src/components/acp/conversation";
+import { Diagnostics } from "../web/src/components/acp/diagnostics";
 import { SessionControls } from "../web/src/components/acp/session-controls";
 import type { ContentBlock } from "@agentclientprotocol/sdk";
 
@@ -25,6 +26,30 @@ describe("ACP presentation boundaries", () => {
     container.remove();
     vi.restoreAllMocks();
     vi.useRealTimers();
+  });
+
+  it("hides empty diagnostics and expands the counted tail with sources and truncation", async () => {
+    await act(async () => root.render(<Diagnostics entries={[]} />));
+    expect(container.childElementCount).toBe(0);
+    await act(async () => root.render(<Diagnostics entries={[
+      { source: "agent", text: "startup", truncated: false },
+      { source: "mcp", text: "<warning>", truncated: true },
+    ]} />));
+    const button = container.querySelector("button")!;
+    expect(button.textContent).toContain("Diagnostics (2)");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector("ol")).toBeNull();
+    await act(async () => button.click());
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    const [agent, mcp] = container.querySelectorAll("li");
+    expect(agent.querySelector("strong")?.textContent).toBe("Agent");
+    expect(agent.querySelector("pre")?.textContent).toBe("startup");
+    expect(agent.querySelector("small")).toBeNull();
+    expect(mcp.querySelector("strong")?.textContent).toBe("MCP");
+    expect(mcp.querySelector("small")?.textContent).toContain("Truncated");
+    expect(mcp.querySelector("pre")?.textContent).toBe("<warning>");
+    await act(async () => button.click());
+    expect(container.querySelector("ol")).toBeNull();
   });
 
   function mockPromptHeight(height: number) {

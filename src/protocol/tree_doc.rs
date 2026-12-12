@@ -276,6 +276,7 @@ pub(crate) const LOAD_FAILURES: usize = 64;
 #[cfg_attr(test, derive(Clone))]
 #[derive(Default)]
 pub(crate) struct Projector {
+    pub(super) diagnostics: Option<Arc<Spec>>,
     sessions: BTreeMap<String, Memo>,
     summaries: Option<Arc<Spec>>,
     /// The last failed loads, oldest first, with the whole error. A stream's `end` carries only
@@ -501,6 +502,12 @@ impl Projector {
         });
         let mut global = global(registry, agent, summaries.clone());
         if let Spec::Object { children, .. } = &mut global {
+            use super::documents::AgentPhase;
+            if matches!(agent.phase, AgentPhase::Stopped | AgentPhase::Error) {
+                self.diagnostics = None;
+            }
+            let tail = self.diagnostics.get_or_insert_with(|| Arc::new(Spec::value(json!([]))));
+            children.insert("diagnostics".into(), Spec::Shared(tail.clone()));
             children.insert("loadFailures".into(), self.load_failures());
             children.insert("ops".into(), self.ops("global"));
         }

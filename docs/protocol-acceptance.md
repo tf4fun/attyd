@@ -522,11 +522,11 @@ r2 are new or changed in revision 2; their runtime code is not migrated yet.
 
 <a id="a32"></a>
 
-32. **Diagnostics (§4.2)** subsequent presentation proposal, based on v0.2.8;
-    not a first-layer acceptance gate. If retained in step 19's scope, MCP-over-ACP connect, message and disconnect
-    appear in `global.live.diagnostics.mcp` (connection count and messages, bounded,
-    oldest dropped with `truncated`); Agent and MCP stderr appear in `agentStderr`;
-    a fresh replica sees the same; nothing is kept across a bridge restart.
+32. **Diagnostics ([protocol §4.7](protocol.md#47-diagnostics))** step 19.
+    A fresh follower of `/global/diagnostics` sees the bounded Agent/MCP stderr
+    tail. Oldest fragments are evicted, clipped fragments marked `truncated`.
+    Agent settings shows a collapsed count with source and text on expansion.
+    Disconnect clears the tail; restart cannot revive it. See [evidence](acp-coverage.md#diagnostics).
 
 <a id="a33"></a>
 

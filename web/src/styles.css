@@ -816,6 +816,11 @@ a.attachment-row:hover > strong { text-decoration: underline; text-underline-off
 .agent-details-body .sidebar-details:first-of-type { border-top: 1px solid var(--line); }
 .sidebar-details summary { padding: 9px 2px; font-size: 9px; }
 .sidebar-details > .raw-json { margin-right: 0; margin-left: 0; }
+.diagnostics button { display: flex; align-items: center; gap: 6px; width: 100%; padding: 9px 2px; background: none; border: 0; color: inherit; font-size: 12px; cursor: pointer; }
+.diagnostics button svg:last-child { margin-left: auto; }
+.diagnostics button[aria-expanded="true"] svg:last-child { transform: rotate(180deg); }
+.diagnostics ol { list-style: none; padding: 0; margin: 0; max-height: 28dvh; overflow: auto; font-size: 12px; }
+.diagnostics pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 3px 0 10px; }
 .agent-auth-details > summary { gap: 6px; }
 .agent-auth-details > summary > svg:last-child { transform: rotate(0); }
 .agent-auth-details[open] > summary > svg:last-child { transform: rotate(90deg); }

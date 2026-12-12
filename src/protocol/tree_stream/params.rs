@@ -75,7 +75,7 @@ pub(crate) fn is_node(path: &str) -> bool {
     match tokens.as_slice() {
         ["global"] | ["catalog"] | ["sessions"] | ["views"] => true,
         ["global", rest @ ..] => match rest {
-            ["op" | "opDetail", tail @ ..] => tail.is_empty(),
+            ["op" | "opDetail" | "diagnostics", tail @ ..] => tail.is_empty(),
             [
                 "ops" | "sessions" | "loadFailures" | "interactions" | "urlFlows" | "terminals",
                 tail @ ..,

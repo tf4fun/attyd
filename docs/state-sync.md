@@ -372,9 +372,8 @@ each changed operation or resource so an intermediate version remains usable.
   scanning that registration map. A release sets `closing` while its own close is
   out. The v1 close
   path of stable rc.5 (`close_session`) is the behavioral reference, not code to restore.
-- **Diagnostics (later proposal).** If step 19 is adopted, the MCP relay and Agent
-  stderr callback can feed a bounded presentation through the commit step. Neither
-  its presence nor a particular buffer shape is a first-layer requirement.
+- **Diagnostics (step 19).** The connection-local stderr tail is published at
+  `/global/diagnostics` ([protocol §4.7](protocol.md#47-diagnostics)).
 - **History status.** `SessionLog::Known` carries `complete` or `partial`;
   `adopt_session_log` sets `partial` instead of building a known empty log.
 - **Controls.** Preserve the existing early-update → setup-response → later-update
@@ -463,9 +462,9 @@ but expired execution handles cannot become live again.
 | 14 | Honest load/resume/fork knowledge and attempt-local rollback; reattach by load on a new connection; fork per [memory model §6.3](bridge-memory-model.md#63-fork): the target never inherits source entries or resources, loads when advertised (`complete`), else keeps only its own staged and later notifications (`partial`); create/fork serialized through `global` with staged early notifications (§9); zero-session Agent recovery; retain current catalog pages/cursors and setup/auth/logout result metadata without request history. State the unknown-session association boundary | D9; source matrix lifecycle/metadata gaps and open rules | 23; direct history, fork (with/without load, colliding tool IDs, no source content), pre-installation notification, reattach, catalog/current-result and zero-session recovery cases |
 | 15 | Terminal handle and output separated: frozen output through release and the connection's end; the holding change | D8 | 12, 24 |
 | 16 | Independent scope interactions and original responders; actual parent-RPC lifetime using existing ingress registration; permission tool patch contributes to timeline; accepted URL outcomes; remove `agent_request`; form schema/value support, ordinary patterns, exact i64 request IDs and integer-bound validation | D10, D11; shared form, ID-domain and URL-result gaps | 7, 8, 11; services S01–S03/F01–F11, including two simultaneous answers and multi-RPC parent lifetime |
-| 17 | Close matrix-to-direct-test coverage alongside each change; exercise retained transport/fs/terminal/auth/MCP paths and extension fallback; keep optional exclusions explicit. This adds tests and evidence, not another runtime state system | Unverified coverage; audit Q5 | Matrix methods, fields, capabilities, replies/cancellation and cleanup; existing convergence remains a separate regression gate |
+| 17 | Implemented: [BranchSync v1 evidence ledger](acp-coverage.md), including extension notification liveness | Audit Q5 | Direct memory, services, HTTP and replica gates listed separately |
 | 18 | Actions: `set_mode`, `set_config` and `close` outside the operation slot, `closing`, `end: closed`; complete controls metadata and isolate late acknowledgements by their actual request; necessary client controls and close confirmation | R1, R2, D12 | 18, 28, 29, 37; direct metadata and late-response cases |
-| 19 | Subsequent presentation work: bounded Agent/MCP diagnostics and collapsible panels; scope decided separately from basic ACP conformance | Historical R3; not a first-layer gap | 32 if retained in the presentation scope |
+| 19 | Implemented: bounded Agent/MCP diagnostics and collapsible display | Presentation | [Capture, lifecycle and UI gates](acp-coverage.md#diagnostics) |
 | 20 | Subsequent presentation work: Markdown export over items, `end` and terminal snapshots; browser cases of settled content and per-interaction answers | (D1, D4, D8 in the client) | 33, 34, 35 |
 
 Dependencies: 10 → 11 → 12 → 13; 15 follows 11. Step 14's history-knowledge and

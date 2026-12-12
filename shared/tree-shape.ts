@@ -40,7 +40,7 @@ function declare(path: string, schema: Schema): void {
   }
 }
 
-declare("/global", object({ ...common, sessions: map(), loadFailures: map(), terminals }));
+declare("/global", object({ ...common, sessions: map(), loadFailures: map(), diagnostics: value(), terminals }));
 declare("/catalog", object({ ...common, pages: list() }));
 declare("/sessions", map(object({ controls: value(), ...common, terminals, entries, prompts: list(), turns: list() })));
 declare("/views", map({ kind: "map", fields: {

@@ -381,7 +381,8 @@ fn global_and_catalog_have_the_scope_members_too() {
     let global = scope_live(&registry, &Scope::Global, &agent(), 4).unwrap();
     let mut members: Vec<&str> = global.as_object().unwrap().keys().map(String::as_str).collect();
     members.sort_unstable();
-    assert_eq!(members, ["agent", "interactions", "op", "sessions", "terminals", "urlFlows"]);
+    assert_eq!(members, ["agent", "diagnostics", "interactions", "op", "sessions", "terminals", "urlFlows"]);
+    assert_eq!(global["diagnostics"], json!([]));
     assert_eq!(global["op"]["kind"], "none");
 
     let catalog = scope_live(&registry, &Scope::Catalog, &agent(), 4).unwrap();

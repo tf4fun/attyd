@@ -55,6 +55,8 @@ fn declarations(cfg: &Config) -> Vec<String> {
         ExitStatus,
         LoginTerminal,
         SessionLive,
+        DiagnosticSource,
+        Diagnostic,
         GlobalLive,
         CatalogLive,
         AgentInfo,

@@ -214,6 +214,16 @@ describe("workspace, read side", () => {
     expect(hook.state.defaultCwd).toBe("/w");
   });
 
+  it("projects diagnostics and clears them on the final global snapshot", async () => {
+    await mount("/");
+    const diagnostics = [{ source: "mcp", text: "warning", truncated: false }];
+    await emit(globalSnapshot(globalLive({ diagnostics })));
+    expect(hook.state.diagnostics).toEqual(diagnostics);
+    await emit(globalSnapshot(globalLive({ agent: agent({ phase: "stopped" }), diagnostics: [] })));
+    expect(hook.state.diagnostics).toEqual([]);
+    expect(posts).toHaveLength(0);
+  });
+
   it("restarts the Agent when the page reconnects and the Agent is stopped", async () => {
     await mount("/");
     await emit(globalSnapshot(globalLive({ agent: agent({ phase: "stopped" }) })));

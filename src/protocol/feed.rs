@@ -373,6 +373,15 @@ impl FeedHandle {
         self.0.feed.lock().expect("the feed is poisoned")
     }
 
+    pub(super) fn publish_diagnostics(&self, tail: Arc<super::tree::Spec>) {
+        let mut feed = self.feed();
+        feed.projector.diagnostics = Some(tail.clone());
+        if let Some(commit) = feed.tree.commit_at("/global/diagnostics", super::tree::Spec::Shared(tail)) {
+            feed.publish_tree(&commit, Instant::now(), &BTreeMap::new());
+            self.0.ready.notify_waiters();
+        }
+    }
+
     /// Publishes what changed (see `Feed::commit`) and wakes the streams.
     #[cfg(test)]
     pub(crate) fn commit(

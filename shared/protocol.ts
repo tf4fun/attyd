@@ -152,7 +152,11 @@ terminals: { [key in string]: Terminal },
  */
 closing: boolean, };
 
-export type GlobalLive = { op: Operation, interactions: { [key in string]: Interaction }, urlFlows: { [key in string]: UrlFlow }, agent: AgentInfo,
+export type DiagnosticSource = "agent" | "mcp";
+
+export type Diagnostic = { source: DiagnosticSource, text: string, truncated: boolean, };
+
+export type GlobalLive = { diagnostics: Array<Diagnostic>, op: Operation, interactions: { [key in string]: Interaction }, urlFlows: { [key in string]: UrlFlow }, agent: AgentInfo,
 /**
  * Sessions the bridge holds.
  */

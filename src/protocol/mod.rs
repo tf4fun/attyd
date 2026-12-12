@@ -14,6 +14,7 @@
 pub(crate) mod admission;
 pub(crate) mod canon;
 pub(crate) mod controls;
+pub(crate) mod diagnostics;
 pub(crate) mod diff;
 pub(crate) mod digest;
 pub(crate) mod documents;
