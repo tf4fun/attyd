@@ -481,7 +481,7 @@ dependencies = [
 [[package]]
 name = "branchsync-core"
 version = "0.1.0"
-source = "git+https://github.com/tf4fun/branchsync.git?rev=a254d45#a254d459d6e7a5f051546a207a253c8be255d7fc"
+source = "git+https://github.com/tf4fun/branchsync.git?rev=9ea11a6#9ea11a698dbaac916c1613e523544bfb0decc806"
 dependencies = [
  "base64",
  "getrandom 0.4.3",
@@ -2936,7 +2936,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

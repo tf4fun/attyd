@@ -270,7 +270,7 @@ fn four_consumers_converge_one_by_one_lagging_reconnecting_and_paused() {
         feed.commit(&registry, &agent(), 0);
         following.take(&mut feed);
         if step % 7 == 6 { lagging.take(&mut feed); }
-        if random.draw().is_multiple_of(3) {
+        if random.draw() % 3 == 0 {
             reconnecting.take(&mut feed);
             reconnecting.reconnect(&mut feed);
         }
