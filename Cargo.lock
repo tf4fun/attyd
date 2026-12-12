@@ -481,7 +481,7 @@ dependencies = [
 [[package]]
 name = "branchsync-core"
 version = "0.1.0"
-source = "git+https://github.com/tf4fun/branchsync.git?rev=9ea11a6#9ea11a698dbaac916c1613e523544bfb0decc806"
+source = "git+https://github.com/tf4fun/branchsync.git?rev=7a5e8b4#7a5e8b4bbfb70812ef38ba322ecad5016c651ca1"
 dependencies = [
  "base64",
  "getrandom 0.4.3",
