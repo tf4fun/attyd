@@ -58,7 +58,7 @@ export interface PromptState {
 }
 
 /**
- * A turn of the session's flat entries, as the bridge publishes the partition (docs/protocol-r4-design.md
+ * A turn of the session's flat entries, as the bridge publishes the partition (docs/protocol.md
  * §4.3): `start..start + length` are its entries, `output` the index of its last agent message.
  */
 export interface TurnHead {

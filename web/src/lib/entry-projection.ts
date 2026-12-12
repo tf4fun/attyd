@@ -1,4 +1,4 @@
-// The thread of a session projected from the entries of its document (docs/protocol-r4-design.md
+// The thread of a session projected from the entries of its document (docs/protocol.md
 // §4.3, bridge memory model §3–§5). The entries are in the order they were received:
 // messages, tool calls, plans and compactions. The turns are the partition the bridge publishes
 // (the client derives none), and each prompt's end closes its turn. The projection is a pure

@@ -1,0 +1,166 @@
+--- a/src/replica.c
++++ b/src/replica.c
+@@ -11,20 +11,12 @@
+ static bool select_path(bs_client_t *c) {
+   const char *p = c->token;
+-  if (eq(p, "/books/B/op"))
+-    c->which = HEAD;
+-  else if (eq(p, "/views/B/status"))
+-    c->which = STATUS;
+-  else {
+-    if (c->primary[0] && !eq(p, c->primary))
+-      return false;
+-    c->body = !strncmp(p, "/books/B/chapters/", 18);
+-    if (c->body) {
+-      if (!p[18] || strspn(p + 18, "0123456789") != strlen(p + 18))
+-        return false;
+-    } else if (!eq(p, "/views/B/latest"))
+-      return false;
+-    strcpy(c->primary, p);
+-    c->which = PRIMARY;
+-  }
++  if (strncmp(p, "/views/", 7))
++    return false;
++  const char *suffix = strchr(p + 7, '/');
++  if (!suffix || suffix == p + 7 ||
++      !eq(suffix, "/device/output") || (c->primary[0] && !eq(p, c->primary)))
++    return false;
++  strcpy(c->primary, p);
++  c->which = PRIMARY;
+   unsigned bit = 1u << c->which;
+   if (c->seen & bit)
+@@ -34,58 +26,16 @@
+ }
+ static void add(bs_sha *s, const char *p) { bs_sha_add(s, p, strlen(p)); }
+-static void decimal(bs_sha *s, uint64_t n) {
+-  char buf[20];
+-  unsigned i = sizeof buf;
+-  do {
+-    buf[--i] = '0' + n % 10;
+-    n /= 10;
+-  } while (n);
+-  bs_sha_add(s, buf + i, sizeof buf - i);
+-}
+-// Reader's bounded header alphabet needs no JSON escaping. Emit JCS order
+-// independently of the wire order, including body before chapter.
++// The device leaf is {text: <window>, truncated: boolean} in JCS order.
+ static void digest(bs_client_t *c, char out[23]) {
+   bs_sha s;
+   uint8_t hash[32];
+   char text[44];
+-  bs_header *h = &c->head;
++  bs_text_hash(&c->chain, hash);
++  bs_encode(hash, 32, text);
+   bs_sha_init(&s);
+-  if (c->which == PRIMARY) {
+-    bs_text_hash(&c->chain, hash);
+-    bs_encode(hash, 32, text);
+-    if (c->body) {
+-      add(&s, "v{\"body\":\"#");
+-      add(&s, text);
+-      add(&s, "\",\"chapter\":");
+-      decimal(&s, h->chapter);
+-    } else {
+-      add(&s, "v{\"chapter\":");
+-      decimal(&s, h->chapter);
+-      add(&s, ",\"text\":\"#");
+-      add(&s, text);
+-      add(&s, "\"");
+-    }
+-  } else if (c->which == HEAD) {
+-    add(&s, "v{\"after\":");
+-    if (h->after[0]) {
+-      add(&s, "\"");
+-      add(&s, h->after);
+-      add(&s, "\"");
+-    } else
+-      add(&s, "null");
+-    add(&s, ",\"id\":\"");
+-    add(&s, h->id);
+-    add(&s, "\",\"kind\":\"");
+-    add(&s, h->kind);
+-    add(&s, "\",\"status\":\"");
+-    add(&s, h->status);
+-    add(&s, "\"");
+-  } else {
+-    add(&s, "v{\"chapter\":");
+-    decimal(&s, h->status_chapter);
+-    add(&s, ",\"operation\":\"");
+-    add(&s, h->operation);
+-    add(&s, h->pending ? "\",\"pending\":true" : "\",\"pending\":false");
+-  }
++  add(&s, "v{\"text\":\"#");
++  add(&s, text);
++  add(&s, "\",\"truncated\":");
++  add(&s, c->head.pending ? "true" : "false");
+   add(&s, "}");
+   bs_sha_final(&s, hash);
+@@ -126,6 +76,6 @@
+   const char *p = c->path, *v = c->token;
+   if (c->which == PRIMARY) {
+-    if (eq(p, "/chapter") && t == 'n') {
+-      h->chapter = c->number;
++    if (eq(p, "/truncated") && (t == 't' || t == 'f')) {
++      h->pending = t == 't';
+       return true;
+     }
+@@ -217,5 +167,5 @@
+       MORE("schema");
+       TAKE('s');
+-      REQUIRE(eq(v, "reader.v1"));
++      REQUIRE(eq(v, "attyd-bs-v1"));
+       MORE("instance");
+       TAKE('s');
+@@ -318,44 +268,13 @@
+               TAKE(':');
+               TAKE('{');
+-              if (c->which == HEAD) {
+-                KEY("id");
+-                STORE(h->id);
+-                REQUIRE(bs_decode(v, 16, id));
+-                MORE("after");
+-                NEXT;
+-                if (t == '0') {
+-                  if (!c->skip)
+-                    h->after[0] = 0;
+-                } else {
+-                  REQUIRE(t == 's' && bs_decode(v, 16, id));
+-                  if (!c->skip)
+-                    strcpy(h->after, v);
+-                }
+-                MORE("kind");
+-                STORE(h->kind);
+-                MORE("status");
+-                STORE(h->status);
+-              } else {
+-                KEY("chapter");
+-                TAKE('n');
+-                if (c->which == STATUS) {
+-                  if (!c->skip)
+-                    h->status_chapter = c->number;
+-                  MORE("operation");
+-                  STORE(h->operation);
+-                  MORE("pending");
+-                  NEXT;
+-                  REQUIRE(t == 't' || t == 'f');
+-                  if (!c->skip)
+-                    h->pending = t == 't';
+-                } else {
+-                  if (!c->skip)
+-                    h->chapter = c->number;
+-                  MORE(c->body ? "body" : "text");
+-                  c->window = true;
+-                  goto window;
+-                }
+-              }
++              KEY("truncated");
++              NEXT;
++              REQUIRE(t == 't' || t == 'f');
++              if (!c->skip)
++                h->pending = t == 't';
++              MORE("text");
++              c->window = true;
++              goto window;
+             snapshot_end:
+               TAKE('}');
+             }

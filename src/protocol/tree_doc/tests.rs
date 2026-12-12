@@ -1,4 +1,4 @@
-//! The revision 4 tree projection (docs/protocol-r4-design.md §4.2, §4.4). Expected values
+//! The revision 4 tree projection (docs/protocol.md). Expected values
 //! are written from the design's shapes, not computed by the projection.
 use std::sync::Arc;
 

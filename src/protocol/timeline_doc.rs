@@ -1,4 +1,4 @@
-//! Entry and attachment projection for the revision 4 tree (docs/protocol-r4-design.md §4).
+//! Entry and attachment projection for the revision 4 tree (docs/protocol.md).
 //!
 //! The memory model's entries are published as they are, except that a content
 //! block carrying bytes (an image, audio or an embedded resource) is replaced

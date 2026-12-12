@@ -1,5 +1,5 @@
 {
- "comment": "Outcomes of lost write answers (docs/protocol-r4-design.md \u00a79.3), computed by an independent statement of the table. Both the bridge and shared/ must reproduce them.",
+ "comment": "Outcomes of lost write answers (docs/protocol.md \u00a79.3), computed by an independent statement of the table. Both the bridge and shared/ must reproduce them.",
  "cases": [
   {
    "name": "admitted: its record is in the log",

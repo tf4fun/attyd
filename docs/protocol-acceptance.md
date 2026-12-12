@@ -1,7 +1,7 @@
 # Protocol acceptance cases
 
-These are the 37 acceptance cases originally numbered in
-`client-api-redesign.md` §11. Their numbers are stable; `a01`–`a37` provide direct
+These are the 37 acceptance cases from the original design ledger.
+Their numbers are stable; `a01`–`a37` provide direct
 links. They specify expected behavior, not a claim that tests or implementation
 already pass. The [implementation plan](state-sync.md#7-fidelity-migration-revision-2)
 assigns the work; the [ACP source matrix](acp-bridge-matrix.md) adds field-level
@@ -27,9 +27,9 @@ Baseline convergence cases below do not substitute for those failure-injection
 requirements. Cases 32–35 contain later presentation work; implementation status
 and release-parity classifications remain in their respective ledgers.
 
-**Revision 4 (2026-10-24).** The failure-injection cases are
-[protocol §12.4](protocol.md#124-independent-acceptance). The scenarios S1–S5 of the
-[design](protocol-r4-design.md#10-scenarios) are run by a client that is not the page,
+**BranchSync v1.** The failure-injection cases are in
+[protocol §12.4](protocol.md#124-independent-acceptance). In addition to the
+[bounded device checks](protocol.md#bounded-device-views), scenarios S1–S5 run through
 `scripts/reference-client-smoke.ts`, against a real server:
 
 | Scenario | Observation required |

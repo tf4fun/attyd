@@ -2,16 +2,16 @@
 
 This document owns implementation structure, migration order and test gates.
 [简易 Agent 交互协议](protocol.md) owns the FE ↔ bridge contract;
-[design rationale](client-api-redesign.md) explains its choices;
+[BranchSync v1](https://github.com/tf4fun/branchsync) defines synchronization under `/bs/v1`;
 [protocol acceptance](protocol-acceptance.md) keeps the numbered behavior cases.
 The [ACP source matrix](acp-bridge-matrix.md) defines the first-layer functionality
 and retained-memory scope. Source coverage is not evidence of completed behavior.
 
-Status: the experimental baseline is `experiment/protocol-v2`. Revision 4 is the
-current wire and the bridge's only publisher; §7.5 records its implementation and
-retirement of the revision 3 publisher (#222). Earlier migration steps below are
-historical requirements, not additional state machines to retain. The current
-contract is [protocol.md](protocol.md). Lifecycle/concurrency work follows the
+The only publisher uses `attyd-bs-v1`. Rust projects the domain tree, including
+on-demand bounded device leaves (§2.5 of the protocol). The browser uses
+`@branchsync/client` for wire helpers, UTF-8 trimming and segmentation, while keeping
+synchronous structural sharing and cached hashes for React. Earlier migration steps
+are historical. Lifecycle/concurrency work follows the
 [TDD ledger](bridge-state-machine-tdd.md).
 
 ## 1. Starting point
@@ -241,7 +241,7 @@ the real outstanding request, without restoring a public owner/CAS/intent system
 
 ## 7. Fidelity migration (revision 2)
 
-Status: **the first layer is implemented in bridge memory except where §7.5 lists a gap; the second layer is being built beside the revision 2 engine, to be cut over at once.** (PR #53 was superseded by the flat timeline.)
+The following migration notes are historical. The current wire is BranchSync v1; see §7.5 for acceptance.
 The current milestone is **ACP → bridge functionality and displayable memory**,
 defined in the [first-layer contract](acp-fidelity-audit.md#9-acp-to-bridge-memory-contract)
 and specified by the [bridge memory model](bridge-memory-model.md) (proposed
@@ -508,146 +508,9 @@ mandatory ACP capabilities.
   guarantees have their own cases and are not mislabeled as regressions. A test
   changed to assert a loss is changed back, not counted as fidelity coverage.
 
-### 7.5 Implementation status (2026-10-23)
+### 7.5 Current acceptance
 
-Each item is one merged pull request into `experiment/protocol-v2`, with its tests
-written first and run by CI only. The bridge is verified through its own memory
-(gate and unit tests that read it); the published rev 2 documents did not change
-while the first layer was built, so the browser suite kept passing. The revision 2
-engine has been removed since (#122): the wire, the clients and the tests are
-revision 3's, served under `/api/v2`.
-
-| Part | Merged | Not yet |
-| --- | --- | --- |
-| **Design** | memory model (#54), client protocol revision 3 (#55) | |
-| **Step 11 — timeline** | reducer over flat entries with the echo rule and derived turns (#56); entries shared structurally (#58); held through load, resume and reattach (#59); live prompts (#60); notification envelope `_meta` (#63); a new session's early notifications (#65) | |
-| **Step 12 — prompt outcomes** | response, Agent error, invalid response and interruption recorded; content kept (#61) | |
-| **Step 13 — idle updates** | updates outside a prompt reduced into the timeline (#62) | |
-| **Step 14 — history knowledge** | unknown / partial / complete (#64); a fork target never inherits source entries (#66); one installation at a time (#67); each timeline named by an epoch (#74) | catalog pages and cursors, setup/auth result metadata, zero-session recovery, session generations (with step 18) |
-| **Step 15 — terminals** | a released terminal a tool embeds keeps its frozen output, also across the connection's end (#68) | shown in its tool card: layer 2 |
-| **Step 16 — interactions** | an interaction belongs to its scope and is shown with or without an operation (#126–#137); an elicitation names a session or an outstanding request, or is refused (#138); answered one at a time at its resource, the `answer` operation removed (#139); the `agent_request` operation kind removed (#140); a URL flow stays `completed` or `ended` until dismissed (#148); a request-scoped interaction ends with the response of the request it names, also where no operation runs (#162); answers to forms are validated against the request's schema (`elicitation_validation`); the exactness the plan asked of IDs is the attachment identity (#152, #153, #156) | the step is complete. A flow `ended` by the connection's end is dismissed by the next connection, which starts without it: by design (audit Q10) |
-| **Step 18 — actions** | controls metadata: each control keeps the `_meta` of the update and of the notification that set it (D12, #117) | session generations guarding late responses (a control is registered under its own operation ID, which a closed and reopened session no longer has, so a stale acknowledgement already changes nothing; an explicit generation is not planned unless a test shows a gap). Controls and close during a prompt (R1, R2) are served and tested (`stream_tests/actions.rs`) |
-| **Layer 2 — building blocks** | document digest, Rust and TypeScript, against independently computed vectors (#69, #70); the timeline as entries with attachment references (#71); the verifying replica (#72); the publisher with epoch, rev and differential snapshots (#73); the live facts of a session (#76); client-chosen operation IDs and repeats (#77); the global and catalog facts (#78); the operation a scope shows, with its scope and `after` (#80); interactions and URL flows in `live`, the whole `live` of a scope (#81), and the publisher's input (#82); the stream query (#83) and the per-subscriber queue that coalesces to snapshots (#84); the feed that publishes every commit (#85) behind a shared handle streams wait on (#86) and is committed to by the bridge beside the rev 2 publisher (#87); checkpoint pacing, 500 ms after a pause and at least every 2 s (#88, #89); `GET /api/v2/stream` with the heartbeat (#90); loading the session a stream follows with its `cwd`, and ending a scope with the reason the bridge recorded (#91, #92) | restoring the acceptance cases of the removed revision 2 tests on revision 3 ([the ledger](rev2-retired-tests.md)); the porting of the browser protocol cases ([list](protocol-browser-cases.md)) |
-| **Layer 2 — wire and clients** | operations, actions and resources over HTTP: every operation answers 202 and the result is in the document, answers per interaction, set_mode/set_config/close and terminal actions (#93–#113); the client stream, the verifying replica set and the write queue in TypeScript; the app on revision 3, with the thread projected from entries (tool calls of old turns shown again), create/fork read from the documents, catalog pages in the document; `GET /api/v2/scopes/{scope}` as one snapshot (#116) | |
-| **Cutover** | rev 2 TypeScript removed (#115); admission, answers, controls and reads served from the feed (#118, #119); the bridge gate checks the feed (#121); the publisher, hub, `/api/v2/stream`, the rev 2 scope routes and their tests removed (#122); the revision 3 routes take the `/api/v2` names (#123); the rev 2 events and reads leave the generated types (#124) | done: the revision 2 layer-1 leftovers are removed (the unused session projection #144, the per-session turn log #145, `canon`'s turn log #146); the generated types now match the documents' terminals, URL flows and operations (#143, #147) |
-| **Dependencies** | vite (#57), webpki crates (#57), vitest (#75) advisories | |
-
-Since then (#150–#156): a catalog page keeps the Agent's `_meta` (#150); a draft pull
-request runs only the fast checks and the full validation starts when it is marked ready
-(#151); attachment identity is one definition, the hash of the block's exact form, for
-a prompt's references (#152) and for the read, whose body is those bytes (#153), which
-the client now verifies before showing anything (#156), and the running operation's input
-names an attachment by that same ID, `_meta` included (#184); the independent acceptance
-rows for concurrent answers (#154) and for integers beyond 2^53 in document digests
-(#155) have their tests.
-
-The three decisions that were left open were settled by comparison with Zed (audit
-Q8–Q10, memory model §11). **Recovery without a session**: an explicit `restart` action
-on `global` (valid when the Agent is `stopped` or `error`), because nothing passive may
-start a connection. Implemented in three pull requests, each tests first: the action in
-the bridge and the server (#159); the write client and the page's *Reconnect*, which
-already shows when the Agent is stopped or failed and now sends it (#160); these
-documents and the test of a restart while the connection initializes. **Public close**: no separate button, since releasing a session already
-closes it at the Agent when it is unneeded and `close` stays an action; no code. **A flow
-`ended` by the connection's end**: stays in the final documents until the next connection
-starts without it; no code.
-
-**Revision 4** ([specification](protocol.md), [design](protocol-r4-design.md), tracked in #203). Each step is one pull request into `experiment/protocol-v2`, tests first, commits checked by the draft pull request's fast validation and the whole suite once ready:
-
-| Step | Merged |
-| --- | --- |
-| 1 — state tree and versions | the versioned tree, its projection of the registry (`op` head and `opDetail`, `heldSince`, `historyRev`, the turn index), committed by the feed beside the scopes (#204) |
-| 2 — hashes | independent vectors; text chains, value, object, map and list hashes in Rust and TypeScript; node hashes in the tree (#205) |
-| 3 — the stream | path follows, per-path version chains, differential snapshots, checkpoints, coalescing, `/global/loadFailures`, served beside revision 3 (#206) |
-| 4 — windows and segments | text windows with bounded events, segment reads (#207) |
-| 5 — operation log and targets | the bounded `ops` log, the four outcomes (Rust and TypeScript on one set of vectors), target writes and the resolution read (#208) |
-| 6 — views, holding, ordering | derived views in the revision of their commit, fixed views ending `absent` / `replaced`, `GET /api/v2/nodes/{path}` as a short subscription that opens, holds and releases a session, request ordering across instances (#209) |
-| 7 — the browser | the tree replica, stream client and scope documents in `shared/`; writes to targets; the thread projected by the published turns; revision 3's TypeScript and its HTTP surface removed; the protocol document rewritten (#210) |
-| 8 — the reference client | windows in the TypeScript replica (hash, request), a minimal device client on a stream and by polling, scenarios S1–S5 against a real server with the figures of a window (#211) |
-
-**Single publisher (#222).** Each `Feed::commit_ending` now projects into the revision 4
-`Tree` once. Admission, controls and cancellation read only the committed target head,
-Agent capabilities and interaction children under the feed lock; they never rebuild a
-whole session. Waiting loads and attachment-read existence checks consult that tree too.
-`Projector` caches each unchanged entry and holds a per-session attachment index. Replacing
-or removing an entry releases its references, and releasing a session drops its index;
-the retained timeline remains the source of its content. Failed load candidates cannot
-replace the installed index.
-
-The revision 3 `Engine`, `live_doc`, `TimelineDoc`, subscriber queues and test replica
-have been removed. The digest primitives and checkpoint pacer remain shared by revision 4.
-The scripted-Agent gate consumes actual R4 events through the R4 client and compares
-native node values after each tree commit; its scope-shaped documents are read-only
-assertion views. Existing prompt/lifecycle assertions, missed-commit detection and
-concurrent subscriber convergence remain. Consumer migration is validated on CI before
-the old publisher is removed. The opt-in [benchmark](testing.md) compares the complete
-production feed commit with `ab4f0c5` on one runner, including the former duplicate
-publication cost, with and without a windowed output subscriber.
-
-A self-review of the whole implementation, with what it found, fixed and did not cover, is in
-[self-review.md](self-review.md).
-
-Deviations from the plan, on purpose:
-
-- Layer-1 pull requests did not change the published documents. Frozen terminal
-  output is therefore memory only until the layer 2 wire carries entries (a first
-  attempt to project it left output on the page without its tool card; #68).
-- Step 11 did not extend the rev 2 turn log with items (the superseded #53). The
-  wire moves from the turn log to entries in one cutover.
-- Waiting on bridge memory, not on published documents, is how gate tests observe a
-  change that publishes nothing.
-
-### 7.4 Second milestone: bridge-to-client replication
-
-Status: implemented ([§7.5](#75-implementation-status-2026-10-23)). The first design,
-proposed 2026-10-21, replicated the memory model's documents with `epoch`/`rev`,
-differential snapshots and client-computed digests (revision 3, kept at the baseline in the
-[history index](history.md)); it is replaced by [protocol revision 4](protocol.md) (state
-tree, per-path versions, Merkle hashes, text windows, serialized writes; reasons in the
-[design](protocol-r4-design.md)). Its acceptance cases are
-[protocol §12.4](protocol.md#124-independent-acceptance). It was implemented after
-the first-layer gate.
-
-This stage designs **简易 Agent 交互协议**, the project's private protocol between
-FE/other presentation clients and the bridge. ACP continues to govern the bridge's
-communication with the Agent.
-The design brief is [protocol §12](protocol.md#12-synchronization-design-requirements):
-basic requirements, semantic representation coverage, unresolved wire decisions
-and independent failure-injection acceptance. “Complete state” means all displayable
-and actionable business state, including resolvable resources; responders and
-execution handles remain internal.
-
-**Sequence:** complete and directly verify ACP functionality and its authoritative
-memory representation first; then design the FE ↔ bridge synchronization protocol
-from that state. This second milestone includes protocol design, not only testing
-an already-fixed synchronization scheme. The existing wire rules and implementation
-are a working baseline to reassess, not constraints that justify removing ACP
-content or changing its lifecycle.
-
-The design must explain how clients receive the full displayable state, verify what
-they have installed, and replace inconsistent or missing state from the bridge,
-including initial subscription, concurrent changes, disconnection and reopen.
-Browser UI state is separate; browser replicas cannot supply authority missing
-from bridge memory. Derive these behaviors from a small shared set of rules and
-retain the memory-only boundary.
-
-Retaining full content and hashing it in the bridge does not prove that a replica
-validates the content it installs. Check the trust placed in received log hashes,
-the detection and replacement of divergent live state, and recovery from a
-mismatched suffix or interrupted stream. Specify the verification points before
-choosing fields or mechanisms. This first-layer plan does not settle the final
-wire shape or repair algorithm.
-
-After the first-layer gate, finish this stage in order:
-
-1. Map the validated memory to the state tree and resource reads: protocol §2–§4.
-2. One synchronization, verification and repair scheme with its write semantics:
-   protocol §5–§9. Replace the turn log, hash chain and held responses in
-   the bridge DTOs and `shared/` together, so only one contract remains.
-3. Add protocol §12.4's independent and failure-injection cases, then implement the
-   smallest bridge and client changes that satisfy them. Keep the existing working paths
-   usable during migration; optional UI and diagnostics remain separate.
-
-Keep existing atomic-application and per-event convergence tests throughout the
-migration. They prove a different property from ACP fidelity and cannot replace the
-direct memory assertions in §7.3.
+Run `npm run check`, the native Rust suite, `scripts/reference-client-smoke.ts`
+(stream, polling, paging and competing writes), and the Playwright suite.
+[Device acceptance](protocol.md#bounded-device-views) checks #240 against a live
+server, including a multibyte window rollover, permission response and checkpoint.

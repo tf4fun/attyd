@@ -1,4 +1,4 @@
-// The replica engine of the client of revision 4 (docs/protocol-r4-design.md §6). A replica holds,
+// The replica engine of the client of BranchSync v1 (docs/protocol.md). A replica holds,
 // per followed path, the subtree as the bridge published it and its path version; it applies a
 // stream's events to them and verifies what it holds by the Merkle hash of design §5. It holds no
 // authoritative state (C1) and runs outside React.
@@ -13,10 +13,10 @@
 // replica is still trusted, and without the path's (`full`) when its content disagrees with the
 // bridge's, so that the bridge sends the whole subtree.
 
-import { child, params, utf8, type Check as ClientCheck } from "@branchsync/client";
+import { child, params, utf8, type Check as ClientCheck, type Event } from "@branchsync/client";
 import { wire, type Hash } from "./digest";
 import { PatchError, applyOps, tokensOf } from "./patch";
-import type { Op } from "./protocol";
+import type { End, Op } from "./protocol";
 import { shapeAt } from "./tree-shape";
 import { SEGMENT_LENGTH, cachedValueHash, inheritTextHashes, isTextWindow, listHash, mapHash, objectHash, type TextRule } from "./tree-hash";
 
@@ -37,10 +37,7 @@ export interface Snapshot {
   readonly node: SNode;
 }
 
-export interface TreeEnd {
-  readonly reason: "deleted" | "closed" | "load_failed" | "absent" | "replaced";
-  readonly error?: { readonly code: string; readonly agentCode?: number };
-}
+export type TreeEnd = Readonly<End>;
 
 export type Change =
   | { readonly path: string; readonly snapshot: Snapshot }
@@ -49,9 +46,7 @@ export type Change =
 
 export interface Check extends Readonly<ClientCheck> {}
 
-export interface TreeEvent {
-  readonly instance?: string;
-  readonly rev: number;
+export interface TreeEvent extends Readonly<Omit<Event, "changes" | "check">> {
   readonly changes?: readonly Change[];
   readonly check?: readonly Check[];
 }
@@ -318,9 +313,10 @@ export class TreeReplicaSet {
   #lastResubscribe: { readonly reason: string; readonly full: boolean; readonly path?: string } | undefined;
   /** The paths whose last event ended them, and why. */
   readonly #ends = new Map<string, TreeEnd>();
+  #maxEvent: number | undefined;
   readonly #base: string;
 
-  constructor(base = "/api/v2/stream") {
+  constructor(base = "/bs/v1/stream") {
     this.#base = base;
   }
 
@@ -341,7 +337,8 @@ export class TreeReplicaSet {
       if (this.#instance !== undefined && held) have[path] = held.version;
     }
     const paths = follow.map(({ path }) => path);
-    const query = params({ follow: paths, window: windows, have, instance: Object.keys(have).length ? this.#instance : undefined });
+    const query = params({ follow: paths, window: windows, have, maxEvent: this.#maxEvent,
+      instance: Object.keys(have).length ? this.#instance : undefined });
     for (const { path, cwd } of follow) {
       const session = sessionOf(path);
       if (cwd !== undefined && session !== undefined) query.append("cwd", `${encodeURIComponent(session)}:${cwd}`);
@@ -368,13 +365,22 @@ export class TreeReplicaSet {
    */
   receive(stream: number, event: TreeEvent): { readonly kind: Received; readonly changed: readonly string[] } {
     if (stream !== this.#current) return { kind: "ignored", changed: [] };
+    if (event.overflow) {
+      // A desktop following a whole session can outgrow the default 1 MiB
+      // frame. Ask for room for the catch-up snapshot on the next stream.
+      const { bytes } = event.overflow;
+      if (Number.isSafeInteger(bytes) && bytes > 0) {
+        this.#maxEvent = Math.min(64 << 20, Math.max(bytes, (this.#maxEvent ?? 1 << 20) * 2));
+      }
+      return this.#fail("stream event overflow", false, undefined);
+    }
     if (typeof event.rev !== "number") return this.#fail("an event without a rev", true, undefined);
     const dropped = event.instance !== undefined && event.instance !== this.#instance;
     const next = new Map(dropped ? [] : this.#replicas);
     const ended = new Map<string, TreeEnd>();
     const changed: string[] = [];
     for (const change of event.changes ?? []) {
-      if (!this.#following.has(change.path)) continue;
+      if (!this.#following.has(change.path) || (!dropped && this.#ends.get(change.path)?.final)) continue;
       const result = applyChange(change.path, next.get(change.path), change, event.rev, this.#windows.get(change.path));
       if (result.kind === "resubscribe") return this.#fail(result.reason, result.full, change.path, dropped, event.instance);
       if (result.kind === "applied") {

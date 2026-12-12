@@ -72,6 +72,7 @@ pub(crate) enum SessionLifecycle {
     Uncertain,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ActiveTurn {

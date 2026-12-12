@@ -1,4 +1,4 @@
-// Operation IDs and the resolution of a write whose answer was lost (docs/protocol-r4-design.md
+// Operation IDs and the resolution of a write whose answer was lost (docs/protocol.md
 // §9.2, §9.3). A client chooses the ID of each operation it starts; with the instance and the
 // path version of the target it held, the target's `op` and its log of operations (`outcome.ts`),
 // it learns whether a write was admitted without keeping a table of past requests.

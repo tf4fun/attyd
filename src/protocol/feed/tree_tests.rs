@@ -1,4 +1,4 @@
-//! The feed commits the revision 4 tree (docs/protocol-r4-design.md §4.1):
+//! The feed commits the revision 4 tree (docs/protocol.md):
 //! one revision per commit that changed anything, under an instance of the process.
 use serde_json::json;
 

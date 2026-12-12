@@ -1,4 +1,4 @@
-// The /api/v2 tree (docs/protocol-r4-design.md §4.2). Object fields not
+// The /bs/v1 tree (docs/protocol.md). Object fields not
 // declared as child nodes belong to the object's own JSON.
 import { child, spec, type Shape as ClientShape, type Spec } from "@branchsync/client";
 import type { TextRule } from "./tree-hash";
@@ -22,7 +22,7 @@ const terminals = map(value("terminal"));
 const entries = list(value("entry"));
 const output = value("outputView");
 
-const tree: ClientShape = { id: "attyd-v2", nodes: {} };
+const tree: ClientShape = { id: "attyd-bs-v1", nodes: {} };
 const shapes = new Map<Spec, Shape>();
 
 function declare(path: string, schema: Schema): void {
@@ -44,6 +44,7 @@ declare("/global", object({ ...common, sessions: map(), loadFailures: map(), ter
 declare("/catalog", object({ ...common, pages: list() }));
 declare("/sessions", map(object({ controls: value(), ...common, terminals, entries, prompts: list(), turns: list() })));
 declare("/views", map({ kind: "map", fields: {
+  device: { kind: "map", fields: { status: value(), interaction: value(), output } },
   output: { kind: "map", fields: { latest: output } },
   history: map(map({ kind: "map", fields: { output: map(output), turn: map(object({ entries })) } })),
 } }));

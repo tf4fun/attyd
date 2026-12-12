@@ -30,6 +30,14 @@ function opened(bytes = N) {
 }
 
 describe("following a path as a window", () => {
+  it("rejects a trim inside a UTF-8 scalar without advancing the replica", () => {
+    const { set, stream } = opened();
+    set.receive(stream, event([snapshot("🙂", 5)], 5, "I"));
+    const change = { path: PATH, from: 5, ops: [{ op: "trim", path: "/text/text", count: 2 }] } as const;
+    expect(set.receive(stream, event([change], 6)).kind).toBe("resubscribe");
+    expect(set.get(PATH)?.version).toBe(5);
+  });
+
   it("asks for the window of the path on the stream", () => {
     const { url } = opened(8192);
     const params = new URL(url, "http://x").searchParams;
@@ -84,7 +92,7 @@ describe("following a path as a window", () => {
   });
 
   it("applies the trim that moves the window over whole segments, and still verifies", () => {
-    let text = "a".repeat(N + SEGMENT_LENGTH - 10);
+    const text = "é".repeat((N + SEGMENT_LENGTH - 10) / 2);
     const { set, stream } = opened();
     set.receive(stream, event([snapshot(text, 5)], 100, "I"));
     // 3000 more bytes: the window then holds more than the rule allows, so its head is trimmed.
@@ -93,14 +101,13 @@ describe("following a path as a window", () => {
     const after = windowOf(next, N);
     const before = windowOf(text, N);
     expect(after.offset).toBeGreaterThan(before.offset);
-    const units = next.slice(before.offset, after.offset).length;
     const ops: Change = {
       path: PATH,
       from: 5,
       ops: [
         { op: "append", path: "/text/text", text: more },
         { op: "set", path: "/text/length", value: after.length },
-        { op: "trim", path: "/text/text", count: units },
+        { op: "trim", path: "/text/text", count: after.offset - before.offset },
         { op: "set", path: "/text/offset", value: after.offset },
         { op: "set", path: "/text/before", value: after.before },
       ],
@@ -110,7 +117,6 @@ describe("following a path as a window", () => {
     const check = { path: PATH, at: 120, hash: H(view(next)) };
     expect(set.receive(stream, { rev: 121, check: [check] }).kind).toBe("ignored");
     expect(set.get(PATH)!.verified).toBe(120);
-    text = next;
   });
 
   it("resubscribes whole when the held window disagrees with a checkpoint", () => {

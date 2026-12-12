@@ -76,7 +76,7 @@ test("replaces loading with the load failure and subscribes again on manual retr
         changes: [
           snapshotChange("/global", { ...global, loadFailures: { "lazy-process-session": failure } }, 2),
           snapshotChange("/catalog", catalog, 2),
-          { path: "/sessions/lazy-process-session", end: { reason: "load_failed", error: { code: "agent_error", agentCode: -32603 } } },
+          { path: "/sessions/lazy-process-session", end: { final: false, reason: "load_failed", error: { code: "agent_error", agentCode: -32603 } } },
         ],
       };
       await route.fulfill({
@@ -104,5 +104,5 @@ test("replaces loading with the load failure and subscribes again on manual retr
 const SCOPE = "session/lazy-process-session";
 
 function isSessionStream(url: URL): boolean {
-  return url.pathname === "/api/v2/stream" && url.searchParams.getAll("follow").includes("/sessions/lazy-process-session");
+  return url.pathname === "/bs/v1/stream" && url.searchParams.getAll("follow").includes("/sessions/lazy-process-session");
 }

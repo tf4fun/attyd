@@ -17,7 +17,7 @@ test("shows ACP approval, choice descriptions and cancellation states from stati
     const browserErrors = collectBrowserErrors(page);
     const apiRequests: string[] = [];
     page.on("request", (request) => {
-      if (new URL(request.url()).pathname.startsWith("/api/")) apiRequests.push(request.url());
+      if (/^\/(api|bs)\//u.test(new URL(request.url()).pathname)) apiRequests.push(request.url());
     });
     await page.goto(`http://127.0.0.1:${address.port}/style-showcase.html`);
     await page.getByRole("button", { name: "审批、设置与状态" }).click();

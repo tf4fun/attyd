@@ -1,4 +1,4 @@
-// Request ordering (docs/protocol-r4-design.md §7.3).
+// Request ordering (docs/protocol.md).
 import { describe, expect, it } from "vitest";
 import { RequestOrder } from "../shared/request-order";
 

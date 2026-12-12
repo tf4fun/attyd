@@ -305,7 +305,7 @@ memory while the session's log or live state refers to it. Documents and events
 carry only an attachment reference: its ID, kind, MIME type and URI. Unsent drafts
 remain browser-local.
 The page reads the block a reference names, as ACP JSON, from
-`/api/v2/sessions/<id>/attachments/<attachmentId>`. It keeps a read block in a
+`/bs/v1/sessions/<id>/attachments/<attachmentId>`. It keeps a read block in a
 presentation cache only while a view shows it, and builds a Blob URL for the chip
 that is revoked when the view goes. Safe media open in a new tab: PNG, JPEG, GIF,
 WebP, AVIF and BMP images, audio and video, and text or JSON shown as plain text.

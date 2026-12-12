@@ -1,6 +1,6 @@
 // A fake bridge for the page's tests: it holds the documents of the scopes the way revision 3 wrote
 // them (a session's `{ history, prompts, live, entries }`, the `live` of `global` and `catalog`) and
-// publishes each change as the revision 4 event a stream would carry: the whole path again as a
+// publishes each change as the BranchSync v1 event a stream would carry: the whole path again as a
 // snapshot, at a new path version, with the hash the bridge would state. The page reads the tree;
 // the cases keep writing documents.
 import { wire } from "../../shared/digest";
@@ -102,7 +102,7 @@ export class TreeBridge {
   loadFailed(sessionId: string, error: Record<string, unknown>): TreeEvent[] {
     this.failures[sessionId] = error;
     const summary: TreeEnd["error"] = {
-      code: String(error.code),
+      code: error.code as NonNullable<TreeEnd["error"]>["code"],
       ...(isRecord(error.data) && typeof error.data.code === "number" ? { agentCode: error.data.code } : {}),
     };
     const events: TreeEvent[] = [];
@@ -110,7 +110,7 @@ export class TreeBridge {
     if (global !== undefined) events.push(this.#publish("global", global));
     events.push({
       rev: this.#rev,
-      changes: [{ path: pathOf(`session/${sessionId}`), end: { reason: "load_failed", error: summary } }],
+      changes: [{ path: pathOf(`session/${sessionId}`), end: { final: false, reason: "load_failed", error: summary } }],
     });
     return events;
   }

@@ -1,4 +1,4 @@
-// The turn index the bridge would publish for some entries (docs/protocol-r4-design.md §4.3,
+// The turn index the bridge would publish for some entries (docs/protocol.md,
 // bridge memory model §5), for the style showcase and the tests, which write entries by hand. The
 // page itself derives no turns: it reads the ones the bridge publishes.
 import type { Entry, MessageEntry, PromptState, TurnHead } from "../../../shared/entries";

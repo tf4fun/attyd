@@ -18,7 +18,7 @@ const cases = (
   }
 ).cases;
 
-describe("revision 4 write outcomes", () => {
+describe("BranchSync v1 write outcomes", () => {
   it("has the vectors", () => {
     expect(cases.length).toBeGreaterThanOrEqual(16);
   });

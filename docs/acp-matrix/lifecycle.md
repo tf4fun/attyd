@@ -490,7 +490,7 @@
 
 | ID | Schema | 编译 | 声明/执行与验收 |
 | --- | --- | --- | --- |
-| `protocolVersion` | `agent.rs:55–164` | True | Exactly v1; no SDK v2 feature. attyd /api/v2 is independent of ACP protocol version. 验收：Reject mismatched negotiated response; keep all initialization data of pinned types. |
+| `protocolVersion` | `agent.rs:55–164` | True | Exactly v1; no SDK v2 feature. attyd /bs/v1 is independent of ACP protocol version. 验收：Reject mismatched negotiated response; keep all initialization data of pinned types. |
 | `client.fs.readTextFile` | `client.rs:2415–2435` | True | Advertised only stdio; actual service elsewhere. 验收：Remote receives false; stdio reads with workspace/permission enforcement. |
 | `client.fs.writeTextFile` | `client.rs:2415–2435` | True | Advertised stdio and not read-only. 验收：Read-only false; backend refuses even if Agent sends anyway. |
 | `client.terminal` | `client.rs:1963–1974` | True | Advertised only stdio. 验收：Remote false and no accidental local execution. |

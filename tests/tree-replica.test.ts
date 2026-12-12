@@ -1,4 +1,4 @@
-// The client's replica of the revision 4 tree (design §6): how it applies a stream's events, what
+// The client's replica of the BranchSync v1 tree (design §6): how it applies a stream's events, what
 // it verifies and when it asks for the whole subtree again. Hashes are those of `hashAt`, which
 // rests on the primitives checked against the independent vectors (protocol-r4-hash.test.ts) and
 // the shape checked against the bridge's tree (tree-shape.test.ts).
@@ -318,14 +318,25 @@ describe("a tree replica", () => {
   it("ends a path: it is dropped, and why is kept until it is followed again", () => {
     const { set, stream } = open([PATH]);
     set.receive(stream, event([snapshot(PATH, [entry("a")], 5)], 100, "I"));
-    const end: Change = { path: PATH, end: { reason: "deleted" } };
+    const end: Change = { path: PATH, end: { final: false, reason: "deleted" } };
     expect(set.receive(stream, event([end], 101))).toEqual({ kind: "applied", changed: [PATH] });
     expect(set.get(PATH)).toBeUndefined();
-    expect(set.endOf(PATH)).toEqual({ reason: "deleted" });
+    expect(set.endOf(PATH)).toEqual({ final: false, reason: "deleted" });
     // The session comes back: the subscription stayed.
     set.receive(stream, event([snapshot(PATH, [], 9)], 120));
     expect(set.get(PATH)).toMatchObject({ version: 9 });
     expect(set.endOf(PATH)).toBeUndefined();
+  });
+
+  it("keeps a fixed view ended on the same stream until explicitly followed again", () => {
+    const path = "/views/s/history/I/1/output/0";
+    const set = new TreeReplicaSet();
+    const { stream } = set.open([{ path }]);
+    set.receive(stream, event([{ path, end: { reason: "absent", final: true } }], 1, "I"));
+    const next = event([snapshot(path, { text: "later" }, 2)], 2);
+    expect(set.receive(stream, next).kind).toBe("ignored");
+    expect(set.endOf(path)?.final).toBe(true);
+    expect(set.receive(set.open([{ path }]).stream, next).kind).toBe("applied");
   });
 
   it("lets nothing of a replaced stream or of a path not followed through", () => {
@@ -340,7 +351,7 @@ describe("a tree replica", () => {
     const set = new TreeReplicaSet();
     const one = set.open([{ path: "/global" }, { path: "/sessions/a b/op", cwd: "/work/x:y" }]);
     const first = new URL(one.url, "http://x");
-    expect(first.pathname).toBe("/api/v2/stream");
+    expect(first.pathname).toBe("/bs/v1/stream");
     expect(first.searchParams.getAll("follow")).toEqual(["/global", "/sessions/a b/op"]);
     expect(first.searchParams.get("instance")).toBeNull();
     expect(first.searchParams.getAll("cwd")).toEqual(["a%20b:/work/x:y"]);

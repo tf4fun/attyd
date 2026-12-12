@@ -1,4 +1,4 @@
-// What the HTTP clients of revision 3 share (docs/protocol.md §6, §7): the transport, the
+// What the HTTP clients of BranchSync v1 share (docs/protocol.md §6, §7): the transport, the
 // write queue and the resource client. Writes and actions go over HTTP and never change a
 // replica: the stream alone does (C1). A write sent without a definite answer is never
 // resent automatically (C3); queued input that was never sent, or was refused with a
@@ -290,7 +290,7 @@ export class ResourceClient {
   readonly #inputs = new Map<string, Promise<ActionOutcome>>();
 
   /** `base` is the API prefix. */
-  constructor(fetch: HttpFetch, base = "/api/v2") {
+  constructor(fetch: HttpFetch, base = "/bs/v1") {
     this.#fetch = fetch;
     this.#base = base;
   }

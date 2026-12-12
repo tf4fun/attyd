@@ -1,4 +1,4 @@
-//! Text windows (docs/protocol-r4-design.md §6.4): a client that follows a path with
+//! Text windows (docs/protocol.md): a client that follows a path with
 //! `window=<path>:<N>` holds each text position under it as the shortest run of whole trailing
 //! segments of at least `N` bytes, with what it needs to verify and continue the hash.
 

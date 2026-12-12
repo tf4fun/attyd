@@ -1,4 +1,4 @@
-//! The state tree of protocol revision 4 (docs/protocol-r4-design.md §4.1, §4.2, §4.7).
+//! The state tree of protocol revision 4 (docs/protocol.md, §4.7).
 //!
 //! The bridge's published state is one tree of nodes. A commit hands `Tree::commit` the
 //! complete tree the bridge now publishes, as a `Spec`; the tree compares it with what it

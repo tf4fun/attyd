@@ -8,7 +8,7 @@ function global(sessions: Record<string, SessionSummary>): GlobalLive {
 }
 
 const summary = (title: string | null): SessionSummary => ({
-  sessionId: "s", cwd: "/w", title, op: { kind: "open", status: "completed" }, pending: { interactions: 0, urlFlows: 0 },
+  sessionId: "s", cwd: "/w", title, activityRev: 1, op: { kind: "open", status: "completed" }, pending: { interactions: 0, urlFlows: 0 },
 });
 
 describe("terminals of the thread", () => {

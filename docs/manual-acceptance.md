@@ -115,7 +115,7 @@ BROWSER_V2_ACK
 | --- | --- |
 | 同 ID 重复提交只执行一次、同 `expect` 竞争只准入一个、丢响应后可查结果 | [HTTP 身份契约](../src/server/stream_tests/bench/request_identity.rs)、[bridge 协调](../src/bridge/protocol_gate_tests.rs)、[协议独立验收](protocol.md#124-independent-acceptance) |
 | hash 校验、差分快照、旧实例/迟到响应拒绝、补发与修复 | [tree replica](../tests/tree-replica.test.ts)、[tree feed](../tests/tree-feed.test.ts)、[reference client](../tests/reference-client.test.ts) |
-| 只同步一个输出 view、文本窗口边界、GET 轮询、与完整页面结果一致 | [独立客户端 smoke](../scripts/reference-client-smoke.ts)、[设计场景 S1–S5](protocol-r4-design.md#10-scenarios) |
+| 只同步一个输出 view、文本窗口边界、GET 轮询、与完整页面结果一致 | [独立客户端 smoke](../scripts/reference-client-smoke.ts)、[协议验收](protocol-acceptance.md) |
 | 长历史内存、资源释放与背压 | [Rust 内存门禁说明](testing.md)、[投影内存用例](../src/protocol/tree_doc/perf_tests.rs)、[终端背压](../src/server/stream_tests/bench/review_terminal_io.rs) |
 
 手工近同时点击不能保证制造同一个 `expect` 的竞争；页面文字相等也不能证明 hash、

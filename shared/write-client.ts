@@ -1,4 +1,4 @@
-// The write side of the client of revision 4 (docs/protocol-r4-design.md §8, §9). Operations are
+// The write side of the client of BranchSync v1 (docs/protocol.md). Operations are
 // written to a target (`global`, `catalog`, `sessions/<id>`) and carry an id the client chose and
 // the `op` its document shows as `expect`; every one is answered `202` when admitted and its
 // result arrives in the document. Actions take no `expect`. Writes and actions never change a
@@ -130,7 +130,7 @@ export class OpsClient {
     const query = new URLSearchParams({ expect: write.expect });
     if (write.instance !== undefined) query.set("instance", write.instance);
     if (write.at !== undefined) query.set("at", String(write.at));
-    return `/api/v2/targets/${targetOf(write.scope)}/ops/${encodeURIComponent(write.id)}?${query}`;
+    return `/bs/v1/targets/${targetOf(write.scope)}/ops/${encodeURIComponent(write.id)}?${query}`;
   }
 
   /** What became of `write`, from the bridge's answer to `resolutionUrl` (§9.3). */
@@ -166,7 +166,7 @@ export class OpsClient {
   async #send(scope: string, body: OpRequest, write: Write | undefined): Promise<WriteOutcome> {
     let response: Awaited<ReturnType<HttpFetch>>;
     try {
-      response = await this.#fetch(`/api/v2/targets/${targetOf(scope)}/ops`, {
+      response = await this.#fetch(`/bs/v1/targets/${targetOf(scope)}/ops`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -210,7 +210,7 @@ export class ActionsClient {
 
   constructor(fetch: HttpFetch) {
     this.#fetch = fetch;
-    this.#resources = new ResourceClient(fetch, "/api/v2");
+    this.#resources = new ResourceClient(fetch, "/bs/v1");
   }
 
   /** Answers one pending interaction, at most once. */
@@ -272,5 +272,5 @@ export class ActionsClient {
 }
 
 function base(scope: string): string {
-  return `/api/v2/targets/${targetOf(scope)}`;
+  return `/bs/v1/targets/${targetOf(scope)}`;
 }

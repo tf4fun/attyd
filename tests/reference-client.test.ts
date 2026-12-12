@@ -20,7 +20,7 @@ function fakeFetch() {
   const pending: Pending[] = [];
   const fetchFake = ((input: RequestInfo | URL) => {
     const url = new URL(String(input));
-    const path = url.pathname.replace("/api/v2/nodes", "");
+    const path = url.pathname.replace("/bs/v1/nodes", "");
     return new Promise<Response>((resolve) => pending.push({ path, url, resolve }));
   }) as typeof fetch;
   return {

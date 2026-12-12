@@ -1,4 +1,4 @@
-//! What became of a write whose answer was lost (docs/protocol-r4-design.md §9.3).
+//! What became of a write whose answer was lost (docs/protocol.md).
 //!
 //! A request `(x, e)` is operation ID `x` written with `expect = e` to a target `W`, while the
 //! client held instance `i` and `W` at path version `t`. The rule reads only what the tree

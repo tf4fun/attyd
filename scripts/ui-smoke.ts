@@ -95,7 +95,7 @@ try {
     client.close();
   }
 
-  console.log("Rust-hosted protocol revision 3 UI smoke passed");
+  console.log("Rust-hosted BranchSync v1 UI smoke passed");
 } finally {
   await server.close();
 }

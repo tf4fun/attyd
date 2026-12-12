@@ -1,4 +1,4 @@
-//! Direct cases for published entries and attachments (docs/protocol-r4-design.md
+//! Direct cases for published entries and attachments (docs/protocol.md
 //! §4). Expected attachment IDs were computed by an independent
 //! implementation (Python `hashlib` over the exact form), not by this module.
 

@@ -8,7 +8,7 @@ import {
 } from "./protocol-smoke-client.js";
 import { startRustTestServer } from "./rust-test-server.js";
 
-// SDK Agent -> ACP client terminal/MCP services, with the same protocol v2
+// SDK Agent -> ACP client terminal/MCP services, with the same BranchSync v1
 // stream and writes the browser uses. Fixtures report results; assertions live here.
 const cwd = process.cwd();
 const sessionCwd = await realpath(await mkdtemp(join(tmpdir(), "attyd-session-services-")));

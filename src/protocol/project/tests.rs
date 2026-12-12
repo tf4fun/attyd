@@ -1,4 +1,4 @@
-//! The state projections shared by the revision 4 tree (docs/protocol-r4-design.md §4).
+//! The state projections shared by the revision 4 tree (docs/protocol.md).
 //! Expected values are written from the protocol shapes, not computed by the projection.
 
 use serde_json::{Value, json};

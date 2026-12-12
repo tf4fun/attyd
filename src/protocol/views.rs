@@ -1,4 +1,4 @@
-//! The views of a session (docs/protocol-r4-design.md §4.5): what a device follows instead of the
+//! The views of a session (docs/protocol.md): what a device follows instead of the
 //! whole history. They are read-only and derived from the tree a commit makes, and exist only
 //! while something follows or reads them.
 //!

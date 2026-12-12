@@ -1,4 +1,4 @@
-// The primitives of the client's hashes (docs/protocol-r4-design.md §5): SHA-256, JCS and the
+// The primitives of the client's hashes (docs/protocol.md): SHA-256, JCS and the
 // form a hash takes on the wire. The hashes of the tree are built on them in `tree-hash.ts`.
 //
 // SHA-256 is synchronous and has no dependency: `crypto.subtle` is missing on non-secure origins,

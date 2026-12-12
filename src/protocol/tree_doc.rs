@@ -1,4 +1,4 @@
-//! The revision 4 tree as the bridge's state projects it (docs/protocol-r4-design.md §4.2).
+//! The revision 4 tree as the bridge's state projects it (docs/protocol.md).
 //!
 //! A projection of the registry into the `Spec` the tree is committed from, keeping unchanged
 //! entry values and the attachment blocks their references name. The operation is split into
@@ -25,6 +25,7 @@ use crate::session_registry::SessionRegistry;
 /// The operation without its input, result and the body of its error (§4.4).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct OpHead {
     pub id: String,
     pub scope: String,
@@ -33,8 +34,10 @@ pub(crate) struct OpHead {
     pub status: OperationStatus,
     pub cancel_requested: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub stop_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub error: Option<ErrorSummary>,
 }
 
@@ -42,10 +45,12 @@ pub(crate) struct OpHead {
 #[cfg_attr(test, derive(Deserialize))]
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct ErrorSummary {
     pub code: ErrorCode,
     /// For `agent_error`: the ACP error's integer `code`.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
     pub agent_code: Option<i64>,
 }
 
@@ -136,16 +141,18 @@ fn common(
     ]
 }
 
+// Publication revisions belong to the tree, not the bridge's live DTO.
+#[derive(Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionSummary<'a> {
+    #[serde(flatten)]
+    live: &'a super::documents::SessionSummary,
+    activity_rev: u64,
+}
+
 /// `/global`.
 fn global(registry: &SessionRegistry, agent: &AgentInfo, sessions: &BTreeMap<String, Memo>) -> Spec {
-    // Publication revisions belong to the tree, not the bridge's live DTO.
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct SessionSummary<'a> {
-        #[serde(flatten)]
-        live: &'a super::documents::SessionSummary,
-        activity_rev: u64,
-    }
     let live = project::project_global(registry, agent);
     let mut children = common(&live.op, &live.interactions, &live.url_flows);
     children.push(("sessions", Spec::map(live.sessions.iter().map(|(id, live)| {

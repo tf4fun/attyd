@@ -32,7 +32,7 @@ bridge 与 Agent 之间继续使用标准 ACP。
 `unstable_protocol_v2` **没有启用**。这来自
 `cargo tree --locked --offline -e features -i agent-client-protocol-schema`，
 不能用 schema 自身的 `unstable` 聚合项代替实际依赖解析结果。
-attyd 的 HTTP `/api/v2` 与 ACP 的实验性协议 v2 是两件事。
+attyd 的 HTTP `/bs/v1` 与 ACP 的实验性协议 v2 是两件事。
 
 ## 2. 怎样使用矩阵
 

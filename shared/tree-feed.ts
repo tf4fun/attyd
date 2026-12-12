@@ -1,4 +1,4 @@
-// The stream client of revision 4 (docs/protocol-r4-design.md §6.1, §6.5). It follows a set of
+// The stream client of BranchSync v1 (docs/protocol.md). It follows a set of
 // paths on one stream at a time and keeps their verified replicas; it reads nothing over HTTP and
 // holds no authoritative state (C1).
 //

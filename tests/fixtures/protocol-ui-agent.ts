@@ -1,4 +1,4 @@
-// A scripted ACP Agent for the protocol v2 browser gates.
+// A scripted ACP Agent for the BranchSync v1 browser gates.
 //
 // The test controls every ordering through files in `ATTYD_UI_GATES`:
 // - `<name>.reached` is written when the Agent arrives at barrier `<name>`, which
@@ -373,7 +373,7 @@ const agent = acp.agent({ name: "protocol-ui-fixture" })
       record("load/permission", { sessionId: params.sessionId, outcome });
     }
     if (armed(`load-${params.sessionId}`)) await barrier(`load-${params.sessionId}`);
-    // A held session's v2 title comes from its notifications, not session/list.
+    // A held session's BranchSync v1 title comes from its notifications, not session/list.
     const title = titles.get(params.sessionId);
     if (title != null) await notify(params.sessionId, { sessionUpdate: "session_info_update", title });
     for (const update of history) await notify(params.sessionId, update);

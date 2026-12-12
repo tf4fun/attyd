@@ -1,21 +1,12 @@
-# 简易 Agent 交互协议
+# attyd on BranchSync v1
 
-This is attyd's project-defined protocol between the FE (and other presentation
-clients) and the bridge. The bridge remains an ordinary ACP client toward the Agent.
-The `/api/v2` endpoint namespace and the revision numbers belong to this application
-protocol, separately from ACP's versions.
+The bridge is an ACP client toward the Agent. It publishes the [bridge memory
+model](bridge-memory-model.md) as the `attyd-bs-v1` tree under `/bs/v1`.
+[tf4fun/branchsync](https://github.com/tf4fun/branchsync) defines the wire protocol,
+Merkle hashes, windows and generic client algorithms. This document defines the
+application paths, projections, writes and resource reads. ACP versions are independent.
 
-Status: **revision 4, designed in [protocol-r4-design](protocol-r4-design.md) (#201, #202), implemented and served under `/api/v2`** (tracked in #203). Layer 1, what the bridge
-keeps in memory and how ACP input changes it, is defined only by the
-[bridge memory model](bridge-memory-model.md). This document defines layer 2: how that
-memory reaches clients and how clients write to it. Where the two disagree, the memory
-model wins. The design record (requirements, scenarios, alternatives, decisions) is
-[protocol-r4-design](protocol-r4-design.md); this document is the specification. Revision 3
-(documents per scope, `epoch` + `rev`, whole-document digests) and revision 2 are at the
-fixed baselines linked in the [history index](history.md); §11 lists what changed.
-
-Related documents: [design rationale](client-api-redesign.md),
-[numbered acceptance cases](protocol-acceptance.md),
+See also [numbered acceptance cases](protocol-acceptance.md),
 [implementation plan](state-sync.md), [test evidence](acp-coverage.md).
 
 ## 1. Model
@@ -78,14 +69,14 @@ of its memory they select and send writes to it. The protocol has these goals:
   interaction answer may be repeated (§7). Anything else whose effect is unknown is left to
   the user, never resent automatically.
 
-**Conventions.** All paths are under `/api/v2`. JSON field names are camelCase. Embedded
+**Conventions.** All paths are under `/bs/v1`. JSON field names are camelCase. Embedded
 ACP types (`ContentBlock`, `ToolCallUpdate`, `PromptResponse`, `RequestPermissionRequest`,
 `InitializeResponse`, …) are carried as the ACP schema pinned in `Cargo.lock` defines
 them, `_meta` included. Types the bridge defines itself are never presented as ACP types.
 
 | Part | Transport | Section |
 | --- | --- | --- |
-| The tree and its nodes | in stream events and `GET /api/v2/nodes/{path}` | §2–§4 |
+| The tree and its nodes | in stream events and `GET /bs/v1/nodes/{path}` | §2–§4 |
 | Stream | SSE | §5 |
 | Operations | `POST`, one endpoint per target | §6 |
 | Actions | `POST` | §7 |
@@ -189,6 +180,7 @@ A client derives no turns: the browser reads `turns`.
 interface OpHead {           // an operation without its `input`, `result` and the body of its error
   id: string; scope: string; after: string | null; kind: OperationKind;
   status: OperationStatus; cancelRequested: boolean;
+  stopReason?: string;
   error?: ErrorSummary;      // of `opDetail.error`, when it failed
 }
 
@@ -254,6 +246,27 @@ interface OutputView {
 A view is materialized while it is followed or read. Its path revision is the revision at
 which its value last changed, or at which it was materialized, whichever is later (§2.7).
 Following or reading a view holds its session like following the session (§8.2).
+
+#### Bounded device views
+
+Follow the leaves below `/views/<id>/device` independently. `status` (1 KiB) gives
+`agentPhase`, a compact `op` including `stopReason`, `activeToolTitle` and
+`pendingInteractions`. `interaction` (4 KiB) is null or the latest pending request,
+with an opaque ID, title, summary, options, `complete` and `actionable`. Only answer
+an actionable permission, using its exact interaction and option IDs (§7). A truncated
+request or an elicitation needs a fuller client. `output` (8 KiB) contains `text` and
+`truncated`; offsets refer to this bounded tail, not the original message.
+
+```text
+GET /bs/v1/stream?follow=/views/s/device/output&window=/views/s/device/output:128&profile=stream&maxEvent=8192
+```
+
+For live acceptance, build the debug binary and run `sh scripts/device-smoke.sh` with
+`BRANCHSYNC_C` pointing to the pinned BranchSync checkout's `c` directory (default
+`../branchsync/c`). The upstream host targets `reader.v1`; the script specializes
+its schema in a temporary copy. The C verifier consumes raw SSE one byte at a time;
+the Node driver checks conditional reads and answers the permission. The 8 KiB
+working-set bound covers C client storage and the GCC protocol stack bound.
 
 ### 2.6 Text positions
 
@@ -392,6 +405,7 @@ interface GlobalFields {              // the own fields of /global
 // optionally `diagnostics` (§4.7)
 
 interface SessionSummary {
+  activityRev: number;                         // latest session activity revision
   sessionId: string;
   cwd: string;
   title: string | null;                        // controls.info.title
@@ -423,6 +437,7 @@ interface OpHead {          // the node `op`: bounded, whatever the size of the 
   kind: OperationKind;
   status: OperationStatus;
   cancelRequested: boolean;
+  stopReason?: string;       // absent while running; ACP reason or completed/cancelled/error
   error?: ErrorSummary;     // when it failed
 }
 
@@ -545,7 +560,7 @@ interface Diagnostics {
 ### 5.1 Subscribing
 
 ```text
-GET /api/v2/stream?instance=<i>&follow=<path>&have=<path>:<version>&window=<path>:<bytes>&cwd=<id>:<dir>
+GET /bs/v1/stream?instance=<i>&follow=<path>&have=<path>:<version>&window=<path>:<bytes>&cwd=<id>:<dir>
 ```
 
 | Parameter | Meaning |
@@ -562,10 +577,9 @@ ignores the old one.
 ### 5.2 Events
 
 ```ts
-type Event =
-  | { instance: string; rev: number; changes: Change[] }   // first event of a stream
-  | { rev: number; changes: Change[] }                     // one commit, or a catch-up
-  | { rev: number; check: Check[] };                       // checkpoint
+// Only the first frame includes the hello, even on overflow.
+type Event = Partial<{ protocol: "branchsync/1"; schema: "attyd-bs-v1"; instance: string; limits: Limits }>
+  & { rev: number } & ({ changes: Change[] } | { check: Check[] } | { overflow: { bytes: number; all: true } });
 
 type Change =
   | { path: string; snapshot: Snapshot }
@@ -573,8 +587,13 @@ type Change =
   | { path: string; end: End };
 
 interface Check { path: string; at: number; hash: string }
-interface End { reason: "deleted" | "closed" | "load_failed" | "absent" | "replaced"; error?: ErrorSummary }
+interface End { reason: "deleted" | "closed" | "load_failed" | "absent" | "replaced"; final: boolean; error?: ErrorSummary }
 ```
+
+`maxEvent` bounds the complete SSE frame (minimum 512 bytes). An overflow marker
+rejects the entire cut and closes the stream. Narrow the selection or raise the limit
+before retrying. `end.final` distinguishes a permanent end of a fixed view from a
+path that can appear again on the same subscription.
 
 The client holds, per followed path `p`, a path version `v_p`.
 
@@ -709,7 +728,7 @@ type Op =
   | { op: "remove"; path: string }                    // map key or array index
   | { op: "append"; path: string; values: unknown[] } // array tail
   | { op: "append"; path: string; text: string }      // string tail
-  | { op: "trim";   path: string; count: number };    // drop the first `count` items or UTF-16 units
+  | { op: "trim";   path: string; count: number };    // drop the first `count` items or UTF-8 bytes (scalar boundaries only)
 ```
 
 `set` requires the parent to exist (`set ""` replaces `p`); every other op requires its
@@ -724,10 +743,10 @@ enclosing value.
 ### 6.1 Request
 
 ```text
-POST /api/v2/targets/{target}/ops                         { id, expect, kind, args }
-POST /api/v2/targets/{target}/actions/{action}            { …args }
-POST /api/v2/targets/{target}/resources/{id}/{action}     { …args }
-GET  /api/v2/targets/{target}/ops/{id}?expect=<e>&instance=<i>&at=<version>
+POST /bs/v1/targets/{target}/ops                         { id, expect, kind, args }
+POST /bs/v1/targets/{target}/actions/{action}            { …args }
+POST /bs/v1/targets/{target}/resources/{id}/{action}     { …args }
+GET  /bs/v1/targets/{target}/ops/{id}?expect=<e>&instance=<i>&at=<version>
 ```
 
 `{target}` is `global`, `catalog` or `sessions/<id>` (the ID percent-encoded as a path
@@ -886,8 +905,8 @@ anything else is left to the user.
 ## 7. Actions
 
 ```text
-POST /api/v2/targets/{target}/actions/{action}                    { …args }
-POST /api/v2/targets/{target}/resources/{resourceId}/{action}     { …args }
+POST /bs/v1/targets/{target}/actions/{action}                    { …args }
+POST /bs/v1/targets/{target}/resources/{resourceId}/{action}     { …args }
 ```
 
 Actions take no `expect` and are not operations (B5). A refusal before anything is sent
@@ -923,10 +942,16 @@ is a §10 error (`404` when the target does not exist).
 
 ### 8.1 Reads
 
+`GET /bs/v1/read?follow=<path>&follow=<other>&hash=<path>:<hash>` returns
+`{instance, rev, results}` in selection order at one cut. Each result is a change or
+`{path, at, hash, unchanged:true}`. Repeat `hash`, `window` or `have` per path;
+`have` requires `instance`. A matching hash can avoid transferring content even
+without a held version. `maxResponse` bounds the serialized body (413 on overflow).
+
 | Read | Result |
 | --- | --- |
-| `GET /api/v2/nodes/{path}?instance&have&window&cwd` | `{ instance, rev, change }`: what a stream's first event would carry for that path, or `{ instance, rev, unchanged: true }` when `instance` matches and `srev(path) ≤ have` |
-| `GET /api/v2/nodes/{path}/segments/{i}?at=<version>` | `{ before: c_{i-1}, segment: s_i }` for the text position at `path`; `409 stale` when segment `i` changed after `at` |
+| `GET /bs/v1/nodes/{path}?instance&have&hash&window&cwd` | `{ instance, rev, change }`: what a stream's first event would carry for that path, or `{ instance, rev, unchanged: true }` when `instance` matches and `srev(path) ≤ have` |
+| `GET /bs/v1/nodes/{path}/segments/{i}?instance=<i>&at=<version>` | `{ before: c_{i-1}, segment: s_i }` for the text position at `path`; `409 stale` when segment `i` changed after `at` |
 | attachments, context search and read | §8.4 |
 
 **Polling.** A client that cannot keep a stream polls `GET /nodes/{path}?have=` with its
@@ -976,9 +1001,9 @@ So a device that only polls opens, keeps and eventually releases a session on it
 
 | Read | Notes |
 | --- | --- |
-| `GET /api/v2/sessions/{id}/attachments/{attachmentId}` | the block as received, in its exact form (below); served while the session's tree references it, else `404` |
-| `GET /api/v2/sessions/{id}/files?query=` | context search within the session's workspace |
-| `GET /api/v2/sessions/{id}/files/content?path=` | context read |
+| `GET /bs/v1/sessions/{id}/attachments/{attachmentId}` | the block as received, in its exact form (below); served while the session's tree references it, else `404` |
+| `GET /bs/v1/sessions/{id}/files?query=` | context search within the session's workspace |
+| `GET /bs/v1/sessions/{id}/files/content?path=` | context read |
 
 **Attachment identity.** The exact form of a block is a deterministic serialization of
 the typed block layer 1 retains (memory model §8.3), not of the raw RPC bytes: JCS key
@@ -1052,32 +1077,11 @@ The body of every non-2xx response is `{ error: ProtocolError }`. A stream that 
 ends; the client subscribes again with the versions it holds.
 
 
-## 11. Previous revisions and changes
+## 11. History
 
-The [history index](history.md) links the fixed earlier drafts, revision 3 included. They
-explain past designs and add no rules. Current work is tracked in
-[the implementation plan](state-sync.md#7-fidelity-migration-revision-2).
-
-Changes from revision 3 (reasons: [protocol-r4-design](protocol-r4-design.md) §2):
-
-| Revision 3 | Revision 4 |
-| --- | --- |
-| scopes `global`, `catalog`, `session/<id>` as documents | one tree; those are its top-level paths; any path can be followed |
-| `epoch` + `rev` per scope | `(instance, rev)` for the bridge; a session rebuild is a subtree replacement |
-| `have=<scope>:<epoch>:<rev>` | `have=<path>:<path version>` with one `instance` per stream |
-| document digest at snapshots and checkpoints | node hash of each followed path, at a stated path version |
-| client-derived turns | `/sessions/<id>/turns`, an index derived by the bridge |
-| — | `/views/<id>/output/latest`; fixed `/views/<id>/history/<instance>/<historyRev>/output/<start>` and `…/turn/<start>` |
-| `op` with input and result | `op` head, `opDetail` with input and result |
-| — | text windows with bounded events, segment reads |
-| `after` on the operation | per-target operation log (last `K`), the outcome of a request |
-| scope endpoints `/api/v2/scopes/…` | target endpoints `/api/v2/targets/…`; reads `/api/v2/nodes/…` |
-| a `GET` holds nothing | a `GET` of a session path observes it like a short subscription |
+The [history index](history.md) links earlier application protocols.
 
 ## 12. Synchronization design requirements
-
-Revision 4's mechanisms and the requirements they meet (R1–R4 and the scenarios S1–S5 are
-in the [design](protocol-r4-design.md#1-requirements)):
 
 | Requirement | Mechanism |
 | --- | --- |

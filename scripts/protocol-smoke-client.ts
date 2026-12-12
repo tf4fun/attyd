@@ -1,8 +1,9 @@
-// The revision 4 client the smokes drive a real server with: the shared `TreeFeedClient` (read as the
+// The BranchSync v1 client the smokes drive a real server with: the shared `TreeFeedClient` (read as the
 // documents of the scopes by `ScopeFeed`) and `OpsClient`, fed by a fetch-based SSE reader, since
 // Node has no `EventSource`. It adds a wait on a replica, and a write that is read to its end, and
 // nothing else.
 
+import { sse } from "@branchsync/client";
 import type { CatalogLive3, GlobalLive3, SessionLive3, ShownOp } from "../shared/documents.js";
 import type { Entry, PromptState } from "../shared/entries.js";
 import { ScopeFeed, type Follow, type ScopeReplica as DocumentReplica } from "../shared/scope-feed.js";
@@ -134,20 +135,9 @@ export function openStream(url: URL, failed: (error: string) => void): StreamSou
     if (response.status !== 200 || response.body == null) {
       throw new Error(`${url.pathname}${url.search} returned ${response.status}: ${await response.text()}`);
     }
-    const decoder = new TextDecoder();
-    const reader = response.body.getReader();
-    let pending = "";
-    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-      pending += decoder.decode(chunk.value, { stream: true });
-      let boundary: number;
-      while ((boundary = pending.indexOf("\n\n")) >= 0) {
-        const frame = pending.slice(0, boundary);
-        pending = pending.slice(boundary + 2);
-        const data = frame.split("\n").filter((line) => line.startsWith("data:"))
-          .map((line) => line.slice(5).replace(/^ /u, "")).join("\n");
-        // Heartbeats are comments, with no data.
-        if (data !== "") source.onmessage?.({ data });
-      }
+    const limit = url.searchParams.get("maxEvent");
+    for await (const event of sse(response.body, limit === null ? undefined : Number(limit))) {
+      source.onmessage?.({ data: JSON.stringify(event) });
     }
     throw new Error(`${url.pathname}${url.search} ended`);
   })().catch((error: unknown) => {

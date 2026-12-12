@@ -1,4 +1,4 @@
-//! Content hashes of protocol revision 4 (docs/protocol-r4-design.md §4.6, §5).
+//! Content hashes of protocol revision 4 (docs/protocol.md).
 //!
 //! Text is hashed as a chain over fixed segments, so that a client can verify and continue a
 //! window of a text it does not hold whole. Everything is `SHA-256`; node hashes are 32 bytes

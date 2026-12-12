@@ -269,6 +269,9 @@ fn every_node_of_the_tree_is_of_the_kind_the_shape_names() {
     world.commit().unwrap();
     let h = world.history_rev();
     world.wanted.insert(latest());
+    for name in ["status", "interaction", "output"] {
+        world.wanted.insert(View::Device { session: "s".into(), name });
+    }
     world.wanted.insert(View::Output { session: "s".into(), instance: "I".into(), history_rev: h, start: 2 });
     world.wanted.insert(View::Turn { session: "s".into(), instance: "I".into(), history_rev: h, start: 2 });
     world.commit().unwrap();
@@ -299,6 +302,7 @@ fn every_node_of_the_tree_is_of_the_kind_the_shape_names() {
     for pattern in [
         "/global", "/global/op", "/global/ops/*", "/global/terminals/*", "/catalog", "/sessions/*", "/sessions/*/entries/*",
         "/sessions/*/turns/*", "/sessions/*/controls", "/views/*/output/latest",
+        "/views/*/device/status", "/views/*/device/interaction", "/views/*/device/output",
         "/views/*/history/*/*/output/*", "/views/*/history/*/*/turn/*/entries/*",
     ] {
         assert!(seen.contains(pattern), "{pattern} was not produced: {seen:?}");
