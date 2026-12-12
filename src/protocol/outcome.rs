@@ -5,6 +5,8 @@
 //! publishes of `W`: its `op`, its `ops` and, for a session, `heldSince`. The same rule is in
 //! `shared/outcome.ts`; both replay `tests/fixtures/protocol-r4-outcome-vectors.json`.
 
+use branchsync_core::{Head, Query, Record, Status, Target};
+#[cfg(test)]
 use serde::Serialize;
 
 /// One record of a target's log, as far as the rule reads it.
@@ -36,6 +38,7 @@ pub(crate) struct Request {
     pub at: u64,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reason {
@@ -47,50 +50,90 @@ pub(crate) enum Reason {
     Expired,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub(crate) enum Outcome {
     /// It took effect; `record` is its ID in the log.
-    Admitted { record: String },
+    Admitted {
+        record: String,
+    },
     /// Another operation replaced `e`: it can never be admitted.
     Superseded,
     /// Not admitted yet: a delayed copy may still be.
     Open,
-    Unknown { reason: Reason },
+    Unknown {
+        reason: Reason,
+    },
 }
 
-/// The outcome of `request` against `target` (§9.3), the rows of the table in order.
-pub(crate) fn outcome(target: &TargetState, request: &Request) -> Outcome {
-    if target.instance != request.instance {
-        return Outcome::Unknown { reason: Reason::Restarted };
+impl Request {
+    fn check<'a>(
+        &self,
+        instance: &str,
+        target: Option<&'a Target>,
+    ) -> branchsync_core::Outcome<'a> {
+        let query = Query {
+            instance: self.instance.clone(),
+            expect: self.expect.clone(),
+            at: self.at,
+        };
+        branchsync_core::outcome(instance, target, &self.id, &query)
     }
-    if target.held_since.is_some_and(|since| since > request.at) {
-        return Outcome::Unknown { reason: Reason::Released };
+}
+
+impl TargetState {
+    /// Only the ID chain participates in resolution. Never serve these skeletal
+    /// records: the published ACP record also carries status and error details.
+    fn into_target(self) -> Target {
+        let head = |id, after| Head {
+            id,
+            after,
+            kind: String::new(),
+            status: Status::Completed,
+        };
+        Target {
+            held_since: self.held_since.unwrap_or(0),
+            head: head(self.op, None),
+            ops: self
+                .ops
+                .into_iter()
+                .map(|r| Record {
+                    head: head(r.id, r.after),
+                    rev: 0,
+                })
+                .collect(),
+        }
     }
-    if let Some(record) = target.ops.iter().find(|record| record.id == request.id) {
-        return Outcome::Admitted { record: record.id.clone() };
+}
+
+#[cfg(test)]
+fn outcome(target: &TargetState, request: &Request) -> Outcome {
+    use branchsync_core::Outcome as Answer;
+    match request.check(&target.instance, Some(&target.clone().into_target())) {
+        Answer::Admitted { record } => Outcome::Admitted {
+            record: record.head.id.clone(),
+        },
+        Answer::Open => Outcome::Open,
+        Answer::Superseded => Outcome::Superseded,
+        Answer::Unknown { reason } => Outcome::Unknown {
+            reason: match reason {
+                "restarted" => Reason::Restarted,
+                "released" => Reason::Released,
+                "expired" => Reason::Expired,
+                other => panic!("unexpected reason {other}"),
+            },
+        },
     }
-    // `e` still being the target's `op` means no operation replaced it, whatever the log says: it
-    // is checked before `superseded`, which must never be answered for a request that may yet be
-    // admitted.
-    if target.op == request.expect {
-        return Outcome::Open;
-    }
-    if target
-        .ops
-        .iter()
-        .any(|record| record.after.as_deref() == Some(request.expect.as_str()))
-    {
-        return Outcome::Superseded;
-    }
-    Outcome::Unknown { reason: Reason::Expired }
 }
 
 /// What the tree publishes of `target`: `global`, `catalog` or `sessions/<id>` (the ID as in a
 /// path, escaped). `None` when the target is not in the tree.
 pub(crate) fn state_of(tree: &super::tree::Tree, target: &str) -> Option<TargetState> {
     let node = tree.get(&format!("/{target}"))?;
-    let op = tree.get(&format!("/{target}/op"))?.as_value()?.0["id"].as_str()?.to_string();
+    let op = tree.get(&format!("/{target}/op"))?.as_value()?.0["id"]
+        .as_str()?
+        .to_string();
     let ops = tree
         .get(&format!("/{target}/ops"))?
         .items()
@@ -119,20 +162,21 @@ pub(crate) fn resolve(
     target: &str,
     request: &Request,
 ) -> Option<serde_json::Value> {
-    let result = match state_of(tree, target) {
-        Some(state) => outcome(&state, request),
-        None if target.starts_with("sessions/") => Outcome::Unknown {
-            reason: if tree.instance() == request.instance { Reason::Released } else { Reason::Restarted },
-        },
-        None => return None,
-    };
-    let mut body = serde_json::to_value(&result).expect("an outcome serializes");
-    if let Outcome::Admitted { record } = &result {
-        let log = tree.get(&format!("/{target}/ops"))?;
-        let held = log.items().iter().filter_map(|item| item.as_value()).find(|(value, _)| value["id"] == record.as_str());
-        body["record"] = held?.0.clone();
+    let state = state_of(tree, target).map(TargetState::into_target);
+    if state.is_none() && !target.starts_with("sessions/") {
+        return None;
     }
-    Some(body)
+    let result = request.check(tree.instance(), state.as_ref());
+    if let branchsync_core::Outcome::Admitted { record } = result {
+        let log = tree.get(&format!("/{target}/ops"))?;
+        let held = log
+            .items()
+            .iter()
+            .filter_map(|item| item.as_value())
+            .find(|(value, _)| value["id"] == record.head.id);
+        return Some(serde_json::json!({ "outcome": "admitted", "record": held?.0 }));
+    }
+    Some(serde_json::to_value(result).expect("an outcome serializes"))
 }
 
 #[cfg(test)]

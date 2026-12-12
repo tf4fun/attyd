@@ -80,7 +80,7 @@ fn the_window_moves_forward_only_by_whole_segments_as_text_grows() {
     for _ in 0..40 {
         text.push_str(&"z".repeat(1500));
         let offset = window(&text, 8192).offset;
-        assert!(offset >= last && offset % L as u64 == 0, "{offset}");
+        assert!(offset >= last && offset.is_multiple_of(L as u64), "{offset}");
         last = offset;
     }
     assert!(last > 0);

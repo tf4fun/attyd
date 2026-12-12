@@ -10,74 +10,32 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::canon::canonical_json;
-pub(crate) use super::digest::Hash;
-
-/// The segment length of a text position, in UTF-8 bytes (§4.6). It is part of every text
-/// hash: changing it changes the protocol.
-pub(crate) const L: usize = 4096;
+pub(crate) use branchsync_core::{Hash, L, segments};
 
 /// The chain state before the first segment.
 pub(crate) const ZERO: Hash = [0; 32];
 
-/// The segments of `text`: its UTF-8 bytes split greedily from the start into runs of at most
-/// `L` bytes, each ending on a code point boundary. Appending to a text changes only its last
-/// segment and adds new ones; earlier segments never change.
-pub(crate) fn segments(text: &str) -> impl Iterator<Item = &str> {
-    let mut rest = text;
-    std::iter::from_fn(move || {
-        if rest.is_empty() {
-            return None;
-        }
-        let mut end = rest.len().min(L);
-        while !rest.is_char_boundary(end) {
-            end -= 1;
-        }
-        let (segment, tail) = rest.split_at(end);
-        rest = tail;
-        Some(segment)
-    })
-}
-
-/// `c_i = H(c_{i-1} ‖ s_i)`: the chain state after `segment`.
+#[cfg(test)]
 pub(crate) fn chain_step(before: &Hash, segment: &str) -> Hash {
-    let mut hasher = Sha256::new();
-    hasher.update(before);
-    hasher.update(segment.as_bytes());
-    hasher.finalize().into()
+    branchsync_core::chain(*before, segment)
 }
 
-/// The chain states after each segment of `text`.
 #[cfg(test)]
-pub(crate) fn chain_states(text: &str) -> Vec<Hash> {
-    let mut state = ZERO;
-    segments(text)
-        .map(|segment| {
-            state = chain_step(&state, segment);
-            state
-        })
-        .collect()
+fn chain_states(text: &str) -> Vec<Hash> {
+    TextChain::continued(text, None).states
 }
 
-/// `h = H("t" ‖ u64be(len) ‖ c_last)` from the chain state after the last segment (`ZERO` for
-/// an empty text) and the text's length in UTF-8 bytes.
-fn finish(length: u64, last: &Hash) -> Hash {
-    let mut hasher = Sha256::new();
-    hasher.update(b"t");
-    hasher.update(length.to_be_bytes());
-    hasher.update(last);
-    hasher.finalize().into()
-}
-
-/// The hash from the chain state after the last segment (tests of a paged text).
 #[cfg(test)]
-pub(crate) fn finish_for_tests(length: u64, last: &Hash) -> Hash {
-    finish(length, last)
+pub(crate) fn finish(length: u64, last: &Hash) -> Hash {
+    branchsync_core::text_hash(length as usize, *last, "")
 }
 
-/// The hash of a whole text.
+#[cfg(test)]
+pub(crate) use finish as finish_for_tests;
+
 #[cfg(test)]
 pub(crate) fn text_hash(text: &str) -> Hash {
-    finish(text.len() as u64, &chain_states(text).last().copied().unwrap_or(ZERO))
+    branchsync_core::text_hash(text.len(), ZERO, text)
 }
 
 /// A computed chain, retained across proven appends. The final segment may grow, so only
@@ -98,7 +56,7 @@ impl TextChain {
         let mut state = chain.states.last().copied().unwrap_or(ZERO);
         for segment in segments(&text[offset..]) {
             offset += segment.len();
-            state = chain_step(&state, segment);
+            state = branchsync_core::chain(state, segment);
             chain.ends.push(offset);
             chain.states.push(state);
         }
@@ -106,7 +64,8 @@ impl TextChain {
     }
 
     pub(crate) fn hash(&self) -> Hash {
-        finish(self.ends.last().copied().unwrap_or(0) as u64, self.states.last().unwrap_or(&ZERO))
+        // All segments have already been chained; only the length tag remains.
+        branchsync_core::text_hash(self.ends.last().copied().unwrap_or(0), self.states.last().copied().unwrap_or(ZERO), "")
     }
 
     /// The segment boundaries before `length` are also those of any appended version.
@@ -130,8 +89,7 @@ impl TextChain {
 /// segment boundary whose chain state is `before`. It equals `text_hash` of the whole text.
 #[cfg(test)]
 pub(crate) fn window_hash(before: &Hash, length: u64, text: &str) -> Hash {
-    let last = segments(text).fold(*before, |state, segment| chain_step(&state, segment));
-    finish(length, &last)
+    branchsync_core::text_hash(length as usize, *before, text)
 }
 
 /// Where a value node keeps its text positions (§4.6).
@@ -252,19 +210,11 @@ pub(crate) fn value_hash_with(rule: TextRule, value: &Value, mut hash_text: impl
     hasher.finalize().into()
 }
 
-fn by_utf16(a: &str, b: &str) -> std::cmp::Ordering {
-    a.encode_utf16().cmp(b.encode_utf16())
-}
-
-fn canon_name(name: &str) -> Vec<u8> {
-    canonical_json(&Value::String(name.to_string()))
-}
-
 fn named(hasher: &mut Sha256, children: Vec<(&str, Hash)>) {
     let mut children = children;
-    children.sort_by(|a, b| by_utf16(a.0, b.0));
+    children.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
     for (name, hash) in children {
-        hasher.update(canon_name(name));
+        hasher.update(serde_json::to_vec(name).expect("a key serializes"));
         hasher.update(hash);
     }
 }

@@ -153,6 +153,14 @@ pub(crate) enum Op {
     Trim { path: String, count: usize },
 }
 
+impl Op {
+    pub(crate) fn path(&self) -> &str {
+        match self {
+            Self::Set { path, .. } | Self::Remove { path } | Self::Append { path, .. } | Self::Trim { path, .. } => path,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(untagged)]

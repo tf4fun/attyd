@@ -41,6 +41,61 @@ fn the_first_commit_is_revision_one_and_an_unchanged_one_is_none() {
 }
 
 #[test]
+fn incremental_tree_matches_branchsync_on_windowed_session_updates() {
+    struct SessionShape;
+    impl branchsync_core::DomainShape for SessionShape {
+        fn id(&self) -> &str {
+            "session-test"
+        }
+
+        fn kind(&self, path: &str) -> Option<Kind> {
+            match path {
+                "" | "/sessions" => Some(Kind::Map),
+                "/sessions/a~1b" => Some(Kind::Object),
+                "/sessions/a~1b/entries" => Some(Kind::List),
+                "/global" | "/sessions/a~1b/entries/0" => Some(Kind::Value),
+                _ => None,
+            }
+        }
+
+        fn text_positions(&self, path: &str, own: &Value) -> Vec<String> {
+            if path.ends_with("/entries/0") {
+                hash::text_pointers(TextRule::Entry, own)
+            } else {
+                vec![]
+            }
+        }
+    }
+
+    let mut tree = Tree::new("i");
+    let mut core: Option<branchsync_core::Tree> = None;
+    let initial = "日😀".repeat(1800);
+    for text in [initial.clone(), format!("{initial}more"), "replacement".into()] {
+        let entry = json!({"kind":"message","chunks":[{"content":{"type":"text","text":text}}]});
+        let entries = Spec::List(vec![Spec::text_value(Arc::new(entry), TextRule::Entry)]);
+        let session = Spec::object(fields(json!({"title":"t"})), [("entries", entries)]);
+        tree.commit(root(&[("a/b", session)])).unwrap();
+        let doc = tree.root().to_value();
+        let next = match &core {
+            None => branchsync_core::Tree::new(SessionShape, doc),
+            Some(prev) => prev.commit(doc).unwrap(),
+        };
+        tree.root().walk("", &mut |path, node| {
+            let other = next.get(path).unwrap();
+            assert_eq!((node.rev(), node.srev(), node.hash()), (other.rev, other.srev, other.hash), "{path}");
+        });
+        let window = Some(hash::L);
+        assert_eq!(tree.root().document(window), next.root.document(window));
+        if let Some(prev) = &core {
+            let v2 = tree.root().partial(prev.rev, window);
+            let shared = next.root.snapshot(Some(prev.rev), window);
+            assert_eq!(json!(v2), json!(shared.node));
+        }
+        core = Some(next);
+    }
+}
+
+#[test]
 fn text_hashes_and_windows_stay_correct_across_append_batches_edits_and_retained_trees() {
     let mut tree = Tree::new("i");
     let mut text = format!("{}{}", "x".repeat(hash::L - 1), "日😀".repeat(2000));

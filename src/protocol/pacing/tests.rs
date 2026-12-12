@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use tokio::time::Instant;
+use std::time::Instant;
 
 use super::*;
 
@@ -14,10 +14,10 @@ fn at(base: Instant, millis: u64) -> Instant {
 
 #[test]
 fn a_scope_without_changes_is_never_due() {
-    let pacer = Pacer::default();
+    let mut pacer = Pacer::default();
     let now = Instant::now();
     assert_eq!(pacer.deadline(), None);
-    assert!(pacer.clone().due(at(now, 10_000)).is_empty());
+    assert!(pacer.due(at(now, 10_000)).is_empty());
 }
 
 #[test]

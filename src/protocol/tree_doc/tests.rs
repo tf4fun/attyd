@@ -435,7 +435,7 @@ fn a_load_changes_served_attachments_only_when_its_history_is_installed() {
     let id = super::super::timeline_doc::attachment_id;
     for (tool, block) in [("t1", &a), ("t2", &b)] {
         registry.append_session_update("s", json!({ "sessionUpdate": "tool_call",
-            "toolCallId": tool, "title": "shot", "content": tool_content(&[block.clone()]) })).unwrap();
+            "toolCallId": tool, "title": "shot", "content": tool_content(std::slice::from_ref(block)) })).unwrap();
     }
     let (mut projector, mut tree) = (Projector::default(), Tree::new("i"));
     project_at(&mut projector, &mut tree, &registry).unwrap();

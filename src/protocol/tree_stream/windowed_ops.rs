@@ -5,39 +5,28 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use super::super::diff;
-use super::super::hash::{self, TextChain};
-use super::super::tree::{Node, Tree, escape, unescape};
+use super::super::hash::TextChain;
+use super::super::tree::{Node, Tree};
 use super::super::window::{self, appends, state_wire};
 use super::super::{AppendTail, Op};
 
-fn op_path(op: &Op) -> &str {
-    match op {
-        Op::Set { path, .. } | Op::Remove { path } | Op::Append { path, .. } | Op::Trim { path, .. } => path,
-    }
-}
-
-/// The deepest node on `path` and the tokens below it, which address into a value node.
-pub(super) fn locate<'a>(tree: &'a Tree, path: &str) -> (&'a Node, Vec<String>) {
-    let tokens: Vec<String> = path.strip_prefix('/').map(|rest| rest.split('/').map(unescape).collect()).unwrap_or_default();
+/// Keep the escaped pointer suffix into the deepest node, without re-encoding it.
+pub(super) fn locate<'a, 'p>(tree: &'a Tree, path: &'p str) -> Option<(&'a Node, &'p str)> {
     let mut node = tree.root();
-    for (index, token) in tokens.iter().enumerate() {
-        match node.child(token) {
+    for ((offset, _), token) in path.match_indices('/').zip(branchsync_core::tokens(path)?) {
+        match node.child(&token) {
             Some(child) => node = child,
-            None => return (node, tokens[index..].to_vec()),
+            None => return Some((node, &path[offset..])),
         }
     }
-    (node, Vec::new())
-}
-
-pub(super) fn pointer(tokens: &[String]) -> String {
-    tokens.iter().map(|token| format!("/{}", escape(token))).collect()
+    Some((node, ""))
 }
 
 /// `value` (the new content at pointer `at` of a value node) with the text positions under it
-/// held as windows. `positions` are the text pointers of the whole value node.
-fn window_inside(node: &Node, positions: &[String], at: &str, value: &Value, bytes: usize) -> Value {
+/// held as windows. The node already indexes all declared positions.
+fn window_inside(node: &Node, at: &str, value: &Value, bytes: usize) -> Value {
     let mut out = value.clone();
-    for position in positions {
+    for position in node.text_history().positions.keys() {
         let Some(relative) = position.strip_prefix(at) else { continue };
         if !(relative.is_empty() || relative.starts_with('/')) {
             continue;
@@ -54,62 +43,46 @@ fn window_inside(node: &Node, positions: &[String], at: &str, value: &Value, byt
 /// The ops a client holding windows of `bytes` applies for the committed `op`; `tree` is the tree
 /// after the commit. `replaced` holds the text positions already sent whole in this commit.
 pub(crate) fn windowed(tree: &Tree, op: &Op, bytes: usize, replaced: &mut BTreeSet<String>) -> Vec<Op> {
-    let path = op_path(op);
-    let (node, rest) = locate(tree, path);
+    let path = op.path();
+    let (node, at) = locate(tree, path).expect("committed op has a valid pointer");
     match op {
         Op::Remove { .. } => vec![op.clone()],
         Op::Set { path, value } => {
-            if rest.is_empty() {
+            if at.is_empty() {
                 return vec![Op::Set { path: path.clone(), value: node.to_value_windowed(bytes) }];
             }
-            let Some((whole, rule)) = node.as_value() else { return vec![op.clone()] };
-            let positions = hash::text_pointers(rule, whole);
-            vec![Op::Set { path: path.clone(), value: window_inside(node, &positions, &pointer(&rest), value, bytes) }]
+            vec![Op::Set { path: path.clone(), value: window_inside(node, at, value, bytes) }]
         }
         Op::Append { path, tail: AppendTail::Values { values } } => {
-            if rest.is_empty() {
+            if at.is_empty() {
                 // A list of nodes: the items appended are the last of the list.
-                let appended = values.len();
-                let items: Vec<Value> = (0..appended)
-                    .filter_map(|n| {
-                        let index = node.list_len()?.checked_sub(appended)? + n;
-                        Some(node.child(&index.to_string())?.to_value_windowed(bytes))
-                    })
-                    .collect();
-                if items.len() == appended {
-                    return vec![Op::Append { path: path.clone(), tail: AppendTail::Values { values: items } }];
-                }
-                return vec![op.clone()];
+                let items = node.items();
+                let Some(first) = items.len().checked_sub(values.len()) else { return vec![op.clone()] };
+                let values = items[first..].iter().map(|item| item.to_value_windowed(bytes)).collect();
+                return vec![Op::Append { path: path.clone(), tail: AppendTail::Values { values } }];
             }
-            let Some((whole, rule)) = node.as_value() else { return vec![op.clone()] };
-            let positions = hash::text_pointers(rule, whole);
-            let at = pointer(&rest);
-            let length = whole.pointer(&at).and_then(Value::as_array).map_or(0, Vec::len);
+            let Some((whole, _)) = node.as_value() else { return vec![op.clone()] };
+            let length = whole.pointer(at).and_then(Value::as_array).map_or(0, Vec::len);
             let first = length.saturating_sub(values.len());
             let values = values
                 .iter()
                 .enumerate()
-                .map(|(n, value)| window_inside(node, &positions, &format!("{at}/{}", first + n), value, bytes))
+                .map(|(n, value)| window_inside(node, &format!("{at}/{}", first + n), value, bytes))
                 .collect::<Vec<_>>();
             vec![Op::Append { path: path.clone(), tail: AppendTail::Values { values } }]
         }
-        Op::Append { path, tail: AppendTail::Text { text } } => {
-            let Some((whole, rule)) = node.as_value() else { return vec![op.clone()] };
-            let at = pointer(&rest);
-            if !hash::text_pointers(rule, whole).contains(&at) {
+        Op::Append { .. } | Op::Trim { .. } => {
+            if !node.text_history().positions.contains_key(at) {
                 return vec![op.clone()];
             }
-            let full = whole.pointer(&at).and_then(Value::as_str).expect("a text position");
-            text_append(path, full, text.len(), bytes, node.text_chain(&at).expect("a text chain"), replaced)
-        }
-        Op::Trim { path, .. } => {
-            let Some((whole, rule)) = node.as_value() else { return vec![op.clone()] };
-            let at = pointer(&rest);
-            if !hash::text_pointers(rule, whole).contains(&at) {
-                return vec![op.clone()];
+            let (whole, _) = node.as_value().expect("text belongs to a value");
+            let full = whole.pointer(at).and_then(Value::as_str).expect("a text position");
+            let chain = node.text_chain(at).expect("a text chain");
+            if let Op::Append { tail: AppendTail::Text { text }, .. } = op {
+                text_append(path, full, text.len(), bytes, chain, replaced)
+            } else {
+                whole_window(path, full, bytes, chain, replaced)
             }
-            let full = whole.pointer(&at).and_then(Value::as_str).expect("a text position");
-            whole_window(path, full, bytes, node.text_chain(&at).expect("a text chain"), replaced)
         }
     }
 }

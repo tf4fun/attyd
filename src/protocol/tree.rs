@@ -13,6 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
+use branchsync_core::Kind;
 use serde_json::{Map, Value};
 
 use super::diff::{self, Text};
@@ -39,13 +40,13 @@ pub(crate) enum Spec {
 }
 
 impl Spec {
-    fn kind(&self) -> u8 {
+    fn kind(&self) -> Option<Kind> {
         match self {
-            Spec::Value(..) => 0,
-            Spec::Object { .. } => 1,
-            Spec::Map(_) => 2,
-            Spec::List(_) => 3,
-            Spec::Keep => u8::MAX,
+            Spec::Value(..) => Some(Kind::Value),
+            Spec::Object { .. } => Some(Kind::Object),
+            Spec::Map(_) => Some(Kind::Map),
+            Spec::List(_) => Some(Kind::List),
+            Spec::Keep => None,
         }
     }
 
@@ -104,6 +105,8 @@ pub(crate) struct TextHistory {
     pub positions: BTreeMap<String, PositionHistory>,
 }
 
+type TextChains = Arc<OnceLock<BTreeMap<String, hash::TextChain>>>;
+
 /// A node with its revisions.
 #[derive(Debug, Clone)]
 pub(crate) struct Node {
@@ -116,8 +119,8 @@ pub(crate) struct Node {
     text: TextHistory,
     /// Computed on a hash/window read, shared when unchanged. Across appends the seed is the
     /// most recently computed chain, not a linked list of prior node versions.
-    chains: Option<Arc<OnceLock<BTreeMap<String, hash::TextChain>>>>,
-    chain_seed: Option<(u64, Arc<OnceLock<BTreeMap<String, hash::TextChain>>>)>,
+    chains: Option<TextChains>,
+    chain_seed: Option<(u64, TextChains)>,
 }
 
 impl Node {
@@ -147,22 +150,14 @@ impl Node {
         }
     }
 
-    /// The length of a list node.
-    pub(crate) fn list_len(&self) -> Option<usize> {
-        match &self.body {
-            Body::List(items) => Some(items.len()),
-            _ => None,
-        }
-    }
-
     /// The kind of this node, as the shape of the tree names it.
     #[cfg(test)]
     pub(crate) fn kind_name(&self) -> &'static str {
-        match &self.body {
-            Body::Value(..) => "value",
-            Body::Object { .. } => "object",
-            Body::Map(_) => "map",
-            Body::List(_) => "list",
+        match self.kind() {
+            Kind::Value => "value",
+            Kind::Object => "object",
+            Kind::Map => "map",
+            Kind::List => "list",
         }
     }
 
@@ -218,70 +213,60 @@ impl Node {
         }
     }
 
-    /// The node's own level and its children, for the snapshot of a stream; with `window`, the
-    /// text positions of a value are held as windows of that many bytes.
-    pub(crate) fn shape(&self, window: Option<usize>) -> super::tree_stream::snapshot::Shape<'_> {
-        use super::tree_stream::snapshot::Shape;
+    /// v2 sends a whole document on first contact, then only changed children.
+    pub(crate) fn partial(&self, have: u64, window: Option<usize>) -> super::tree_stream::wire::SNode {
+        use super::tree_stream::wire::SNode;
+        let changed = |children: &BTreeMap<String, Node>| {
+            children.iter()
+                .filter(|(_, node)| node.srev > have)
+                .map(|(k, node)| (k.clone(), node.partial(have, window)))
+                .collect()
+        };
         match &self.body {
-            Body::Value(value, rule) => Shape::Value(match window {
+            Body::Value(..) => SNode::Value { v: self.document(window) },
+            Body::Object { fields, children } => SNode::Object {
+                o: Value::Object(fields.clone()),
+                k: children.keys().cloned().collect(),
+                c: changed(children),
+            },
+            Body::Map(children) => SNode::Map {
+                m: children.keys().cloned().collect(),
+                c: changed(children),
+            },
+            Body::List(items) => SNode::List {
+                l: items.len(),
+                c: items.iter().enumerate()
+                    .filter(|(_, node)| node.srev > have)
+                    .map(|(i, node)| (i.to_string(), node.partial(have, window)))
+                    .collect(),
+            },
+        }
+    }
+
+    pub(crate) fn to_value_windowed(&self, window: usize) -> Value {
+        self.document(Some(window))
+    }
+
+    pub(crate) fn to_value(&self) -> Value {
+        self.document(None)
+    }
+
+    /// Materialize only the requested subtree; cached windows avoid copying full strings.
+    pub(crate) fn document(&self, window: Option<usize>) -> Value {
+        match &self.body {
+            Body::Value(value, rule) => match window {
                 Some(bytes) => self.windowed_value(*rule, value, bytes),
                 None => (**value).clone(),
-            }),
-            Body::Object { fields, children } => Shape::Object(
-                Value::Object(fields.clone()),
-                children.iter().map(|(key, node)| (key.clone(), node)).collect(),
-            ),
-            Body::Map(children) => Shape::Map(
-                children.keys().cloned().collect(),
-                children.iter().map(|(key, node)| (key.clone(), node)).collect(),
-            ),
-            Body::List(items) => Shape::List(
-                items.len(),
-                items.iter().enumerate().map(|(index, node)| (index.to_string(), node)).collect(),
-            ),
-        }
-    }
-
-    /// `to_value`, with the text positions held as windows of `window` bytes.
-    pub(crate) fn to_value_windowed(&self, window: usize) -> Value {
-        match &self.body {
-            Body::Value(value, rule) => self.windowed_value(*rule, value, window),
+            },
             Body::Object { fields, children } => {
                 let mut object = fields.clone();
-                for (key, child) in children {
-                    object.insert(key.clone(), child.to_value_windowed(window));
-                }
+                object.extend(children.iter().map(|(key, node)| (key.clone(), node.document(window))));
                 Value::Object(object)
             }
             Body::Map(children) => Value::Object(
-                children
-                    .iter()
-                    .map(|(key, child)| (key.clone(), child.to_value_windowed(window)))
-                    .collect(),
+                children.iter().map(|(key, node)| (key.clone(), node.document(window))).collect(),
             ),
-            Body::List(items) => Value::Array(items.iter().map(|item| item.to_value_windowed(window)).collect()),
-        }
-    }
-
-    /// The node's subtree as one JSON value: an object is its fields and children, a map its
-    /// keys, a list its items.
-    pub(crate) fn to_value(&self) -> Value {
-        match &self.body {
-            Body::Value(value, _) => (**value).clone(),
-            Body::Object { fields, children } => {
-                let mut object = fields.clone();
-                for (key, child) in children {
-                    object.insert(key.clone(), child.to_value());
-                }
-                Value::Object(object)
-            }
-            Body::Map(children) => Value::Object(
-                children
-                    .iter()
-                    .map(|(key, child)| (key.clone(), child.to_value()))
-                    .collect(),
-            ),
-            Body::List(items) => Value::Array(items.iter().map(Node::to_value).collect()),
+            Body::List(items) => Value::Array(items.iter().map(|item| item.document(window)).collect()),
         }
     }
 
@@ -303,12 +288,12 @@ impl Node {
     }
 
     /// Which kind of node this is, to tell a changed kind from a changed value.
-    fn kind(&self) -> u8 {
+    fn kind(&self) -> Kind {
         match self.body {
-            Body::Value(..) => 0,
-            Body::Object { .. } => 1,
-            Body::Map(_) => 2,
-            Body::List(_) => 3,
+            Body::Value(..) => Kind::Value,
+            Body::Object { .. } => Kind::Object,
+            Body::Map(_) => Kind::Map,
+            Body::List(_) => Kind::List,
         }
     }
 
@@ -524,7 +509,7 @@ impl Node {
                 }
             };
         }
-        let comparable = old.filter(|old| old.kind() == spec.kind());
+        let comparable = old.filter(|old| Some(old.kind()) == spec.kind());
         if comparable.is_some() {
             return Node::reconcile(comparable, spec, rev, path, ops);
         }
@@ -676,14 +661,7 @@ impl Tree {
 
     /// The node at `path`, a JSON Pointer (RFC 6901; `""` is the root).
     pub(crate) fn get(&self, path: &str) -> Option<&Node> {
-        let mut node = &self.root;
-        if path.is_empty() {
-            return Some(node);
-        }
-        for token in path.strip_prefix('/')?.split('/') {
-            node = node.child(&unescape(token))?;
-        }
-        Some(node)
+        branchsync_core::tokens(path)?.iter().try_fold(&self.root, |node, key| node.child(key))
     }
 
     /// Publishes `root`, the complete tree. When it differs from the published one the
@@ -753,7 +731,10 @@ impl Tree {
     /// of one subtree, for state that changes outside the projection of the registry. `None`
     /// when it changes nothing, or when the path's parent does not exist.
     pub(crate) fn commit_at(&mut self, path: &str, spec: Spec) -> Option<Committed> {
-        let tokens: Vec<String> = path.strip_prefix('/')?.split('/').map(unescape).collect();
+        let tokens = branchsync_core::tokens(path)?;
+        if tokens.is_empty() {
+            return None;
+        }
         let next = self.rev + 1;
         let mut ops = Vec::new();
         // `replace_at` changes the tree only when it succeeds, and a replacement that changes no

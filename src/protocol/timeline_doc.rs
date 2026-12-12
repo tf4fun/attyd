@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::canon::{AttachmentKind, AttachmentRef, AttachmentTag, canonical_number, write_string};
+use super::canon::{AttachmentKind, AttachmentRef, AttachmentTag};
 use super::timeline::Entry;
 
 /// The blocks the published entries reference, by attachment ID, as the bridge
@@ -73,21 +73,7 @@ pub(crate) fn exact_form(value: &Value) -> Vec<u8> {
 
 fn write_exact(value: &Value, out: &mut Vec<u8>) {
     match value {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(value) => {
-            out.extend_from_slice(if *value { "true" } else { "false" }.as_bytes());
-        }
-        Value::Number(number) => {
-            let text = if let Some(integer) = number.as_i64() {
-                integer.to_string()
-            } else if let Some(integer) = number.as_u64() {
-                integer.to_string()
-            } else {
-                canonical_number(number)
-            };
-            out.extend_from_slice(text.as_bytes());
-        }
-        Value::String(text) => write_string(text, out),
+        Value::Number(n) if n.is_f64() => out.extend_from_slice(branchsync_core::jcs(value).as_bytes()),
         Value::Array(items) => {
             out.push(b'[');
             for (index, item) in items.iter().enumerate() {
@@ -107,12 +93,14 @@ fn write_exact(value: &Value, out: &mut Vec<u8>) {
                 if index > 0 {
                     out.push(b',');
                 }
-                write_string(key, out);
+                serde_json::to_writer(&mut *out, key).expect("a string serializes");
                 out.push(b':');
                 write_exact(value, out);
             }
             out.push(b'}');
         }
+        // serde_json writes integers exactly, including u64 values outside the JCS safe range.
+        scalar => serde_json::to_writer(out, scalar).expect("a JSON scalar serializes"),
     }
 }
 
