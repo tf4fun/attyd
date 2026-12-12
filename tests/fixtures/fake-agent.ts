@@ -1767,7 +1767,6 @@ const agent = acp
         await client.request(acp.methods.client.terminal.release, terminal);
         liveTerminals.delete(terminal.terminalId);
       };
-      const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
       try {
         const longTask = await create({
           command: process.execPath,
@@ -1805,10 +1804,25 @@ const agent = acp
 
         // Keep this service in the shell's process group: nohup alone does not
         // detach it. Its independent watchdog also bounds failed-test cleanup.
-        const serviceScript = `const fs = require("node:fs"); const http = require("node:http"); const server = http.createServer((request, response) => response.end("BACKGROUND_SERVICE_READY:" + process.pid)); server.listen(0, "127.0.0.1", () => fs.writeFileSync(${JSON.stringify(readyPath)}, JSON.stringify({ pid: process.pid, port: server.address().port }))); setTimeout(() => process.exit(0), 30000);`;
-        const readyScript = `const fs = require("node:fs"); setInterval(() => { if (fs.existsSync(${JSON.stringify(readyPath)})) process.exit(0); }, 20); setTimeout(() => process.exit(1), 5000);`;
+        const serviceScript = `
+          const fs = require("node:fs");
+          const http = require("node:http");
+          const server = http.createServer((request, response) => response.end("BACKGROUND_SERVICE_READY:" + process.pid));
+          server.listen(0, "127.0.0.1", () => fs.writeFileSync(process.argv[1], JSON.stringify({ pid: process.pid, port: server.address().port })));
+          setTimeout(() => process.exit(0), 30000);
+        `;
+        const readyScript = `
+          const fs = require("node:fs");
+          setInterval(() => { if (fs.existsSync(process.argv[1])) process.exit(0); }, 20);
+          setTimeout(() => process.exit(1), 5000);
+        `;
         const shell = await create({
-          command: `nohup ${shellQuote(process.execPath)} -e ${shellQuote(serviceScript)} </dev/null >/dev/null 2>&1 & child=$!; ${shellQuote(process.execPath)} -e ${shellQuote(readyScript)}; ready=$?; printf '%s\\n' "$child"; exit "$ready"`,
+          command: "/bin/sh",
+          args: [
+            "-c",
+            `nohup "$1" -e "$2" -- "$4" </dev/null >/dev/null 2>&1 & child=$!; "$1" -e "$3" -- "$4"; ready=$?; printf '%s\\n' "$child"; exit "$ready"`,
+            "terminal-lifecycle", process.execPath, serviceScript, readyScript, readyPath,
+          ],
         });
         const shellStatus = await client.request(acp.methods.client.terminal.waitForExit, shell);
         const shellOutput = await client.request(acp.methods.client.terminal.output, shell);
@@ -2007,7 +2021,9 @@ const agent = acp
         command: process.execPath,
         args: [
           "-e",
-          `const fs = require("node:fs"); process.stdout.write("LIVE_START中😀\\n"); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(gatePath)})) { process.stdout.write("LIVE_END\\n"); clearInterval(timer); } }, 25);`,
+          `const fs = require("node:fs"); process.stdout.write("LIVE_START中😀\\n"); const timer = setInterval(() => { if (fs.existsSync(process.argv[1])) { process.stdout.write("LIVE_END\\n"); clearInterval(timer); } }, 25);`,
+          "--",
+          gatePath,
         ],
       });
       await client.notify(acp.methods.client.session.update, {
