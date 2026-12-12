@@ -186,6 +186,7 @@ pub(crate) fn resolve(
 }
 
 /// RFC 8785 (JCS) serialization.
+#[cfg(test)]
 pub(crate) fn canonical_json(value: &Value) -> Vec<u8> {
     branchsync_core::jcs(value).into_bytes()
 }

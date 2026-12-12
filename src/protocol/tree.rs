@@ -232,6 +232,7 @@ impl Node {
     pub(crate) fn document(&self, window: Option<usize>) -> Value {
         self.inner.document(window)
     }
+    #[cfg(test)]
     pub(crate) fn to_value(&self) -> Value {
         self.document(None)
     }
