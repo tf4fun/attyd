@@ -4,6 +4,7 @@ use super::super::digest;
 use super::super::tree::Tree;
 use super::wire::{SNode, Snapshot};
 
+#[cfg(test)]
 impl From<branchsync_core::wire::SNode> for SNode {
     fn from(node: branchsync_core::wire::SNode) -> Self {
         use branchsync_core::wire::SNode as Core;

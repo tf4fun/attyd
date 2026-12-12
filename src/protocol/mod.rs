@@ -149,7 +149,7 @@ pub(crate) enum Op {
         #[serde(flatten)]
         tail: AppendTail,
     },
-    /// Drops the first `count` array items or UTF-16 units.
+    /// Drops the first `count` array items or UTF-8 bytes.
     Trim { path: String, count: usize },
 }
 

@@ -79,7 +79,7 @@ async fn cancel_without_a_new_id_keeps_the_prompt_identity_and_is_repeatable() {
 async fn losing_the_http_response_preserves_the_client_identity_and_queryable_result() {
     let (bench, mut link) = Bench::ws(json!({})).await;
     bench.create_with(&mut link, "s", json!({})).await;
-    let (_, held) = bench.call(Method::GET, "/api/v2/nodes/sessions/s/op", None).await;
+    let (_, held) = bench.call(Method::GET, "/bs/v1/nodes/sessions/s/op", None).await;
     let snapshot = &held["change"]["snapshot"];
     let expect = snapshot["node"]["v"]["id"].as_str().unwrap();
     let instance = held["instance"].as_str().unwrap();
@@ -96,7 +96,7 @@ async fn losing_the_http_response_preserves_the_client_identity_and_queryable_re
     // No response bytes were read. The client only retains its original request identity.
     drop(connection);
     let outcome_url = format!(
-        "/api/v2/targets/sessions/s/ops/{CLIENT_ID}?expect={expect}&instance={instance}&at={at}"
+        "/bs/v1/targets/sessions/s/ops/{CLIENT_ID}?expect={expect}&instance={instance}&at={at}"
     );
     let (status, admitted) = bench.call(Method::GET, &outcome_url, None).await;
     assert_eq!(status, StatusCode::OK, "{admitted}");

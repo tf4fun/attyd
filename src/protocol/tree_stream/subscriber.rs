@@ -46,7 +46,7 @@ fn fixed_end(tree: &Tree, path: &str) -> Option<End> {
         Gone::Absent => EndReason::Absent,
         Gone::Replaced => EndReason::Replaced,
     };
-    Some(End { reason, error: None })
+    Some(End { reason, error: None, r#final: true })
 }
 
 pub(crate) struct Subscriber {
@@ -82,7 +82,7 @@ impl Subscriber {
     /// One final read after shutdown: deliver the existing cut without holding a session,
     /// requesting a load, or tracking subsequent publication.
     pub(crate) fn final_snapshot(query: &StreamQuery, tree: &Tree) -> Self {
-        let mut subscriber = Self::new(query, tree);
+        let mut subscriber = Self::initial(query, tree, true);
         for state in subscriber.paths.values_mut() {
             state.demand = false;
             state.over = true;
@@ -93,12 +93,27 @@ impl Subscriber {
     /// A subscriber for `query`, aligned with `tree`: its first event names the instance and
     /// carries, per followed path, a snapshot from the version the client holds when it holds
     /// the tree's instance, else a whole one.
+    #[cfg(test)]
     pub(crate) fn new(query: &StreamQuery, tree: &Tree) -> Self {
+        Self::initial(query, tree, false)
+    }
+
+    pub(crate) fn initial(query: &StreamQuery, tree: &Tree, reading: bool) -> Self {
         let same_instance = query.instance.as_deref() == Some(tree.instance());
         let mut paths = BTreeMap::new();
         let mut changes = Vec::new();
         for follow in &query.follow {
-            let have = follow.have.filter(|_| same_instance);
+            let have = tree.get(&follow.path).and_then(|node| {
+                let hash = query.hashes.get(&follow.path);
+                let matches = hash.map(|h| *h == digest::wire(&node.hash()));
+                // A poll with a matching hash needs only metadata. Avoid copying
+                // a potentially large subtree just to discard it in the encoder.
+                if reading && (same_instance || query.instance.is_none()) && matches == Some(true) {
+                    return Some(node.srev());
+                }
+                follow.have.filter(|&at| same_instance && (at < node.srev()
+                    || (at == node.srev() && matches != Some(false))))
+            });
             let mut state = PathState { window: follow.window, written: have, queued: None, present: false, over: false, demand: true };
             match snapshot_windowed(tree, &follow.path, have, follow.window) {
                 Some(snapshot) => {
@@ -111,7 +126,7 @@ impl Subscriber {
                     state.over = fixed.is_some();
                     changes.push(Change::End {
                         path: follow.path.clone(),
-                        end: fixed.unwrap_or(End { reason: EndReason::Absent, error: None }),
+                        end: fixed.unwrap_or(End { reason: EndReason::Absent, error: None, r#final: false }),
                     });
                 }
             }
@@ -129,7 +144,10 @@ impl Subscriber {
             queue: VecDeque::new(),
             queued_bytes: 0,
             instance_written: false,
-            pacer: Pacer::default(),
+            pacer: Pacer::new(
+                std::time::Duration::from_millis(query.check_ms.unwrap_or(2000)),
+                std::time::Duration::from_millis(query.quiet_ms.unwrap_or(500)),
+            ),
         };
         subscriber.push(first);
         subscriber
@@ -143,7 +161,7 @@ impl Subscriber {
             .flatten()
             .any(|change| matches!(change, Change::Ops { .. }));
         let counted = if has_ops {
-            // Count the v2 envelope without allocating an encoded copy.
+            // Count the envelope without allocating an encoded copy.
             branchsync_core::wire::bounded(&event, 0, false).unwrap_err()
         } else {
             0
@@ -244,7 +262,7 @@ impl Subscriber {
                         state.over = fixed.is_some();
                         let end = fixed
                             .or_else(|| session_of(path).and_then(|session_id| ended.get(&session_id).cloned()))
-                            .unwrap_or(End { reason: EndReason::Absent, error: None });
+                            .unwrap_or(End { reason: EndReason::Absent, error: None, r#final: false });
                         // An end for a reason is no reason to ask for the session again.
                         state.demand = end.reason == EndReason::Absent;
                         changes.push(Change::End { path: path.clone(), end });
@@ -406,7 +424,7 @@ impl Subscriber {
                     if end.is_some() || state.written.is_some() {
                         changes.push(Change::End {
                             path: path.clone(),
-                            end: end.unwrap_or(End { reason: EndReason::Absent, error: None }),
+                            end: end.unwrap_or(End { reason: EndReason::Absent, error: None, r#final: false }),
                         });
                     }
                 }

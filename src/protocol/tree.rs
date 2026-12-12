@@ -60,14 +60,16 @@ impl Spec {
     }
 }
 
-/// Core asks for node boundaries separately from the projection. Record the v2
+pub(crate) const SCHEMA: &str = "attyd-bs-v1";
+
+/// Core asks for node boundaries separately from the projection. Record the domain
 /// declarations while lowering the spec, including arbitrary escaped map keys.
 #[derive(Default)]
 struct Shape(HashMap<String, (Kind, TextRule)>);
 
 impl DomainShape for Shape {
     fn id(&self) -> &str {
-        "attyd-v2"
+        SCHEMA
     }
     fn kind(&self, path: &str) -> Option<Kind> {
         Some(self.0.get(path)?.0)
@@ -109,7 +111,7 @@ impl Shape {
     }
 }
 
-/// V2 exposes lists as slices and keeps the append boundary for derived output
+/// The bridge exposes lists as slices and keeps the append boundary for derived output
 /// views. The immutable core node owns all values, versions, hashes and chains.
 #[derive(Clone)]
 pub(crate) struct Node {
@@ -264,7 +266,7 @@ impl Node {
     }
 }
 
-/// Diff only changed branches. V2 appends lists even from empty, replaces
+/// Diff only changed branches. The bridge appends lists even from empty, replaces
 /// shrinking lists, and applies its terminal-tail policy inside value nodes.
 fn changes(path: &str, old: &CoreNode, new: &CoreNode, ops: &mut Vec<Op>) {
     if std::ptr::eq(old, new) {

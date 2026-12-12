@@ -1,4 +1,4 @@
-//! `GET /api/v2/stream`, the reads of nodes and the writes to targets over real HTTP (protocol
+//! `GET /bs/v1/stream`, the reads of nodes and the writes to targets over real HTTP (protocol
 //! revision 4 §6–§9).
 //!
 //! The server listens on a TCP port and its bridge connects to a scripted
@@ -356,7 +356,7 @@ impl Server {
         let created = send(
             self.address,
             Method::POST,
-            "/api/v2/targets/global/ops",
+            "/bs/v1/targets/global/ops",
             Some(body),
         )
         .await;
@@ -405,16 +405,16 @@ async fn send(
 }
 
 
-/// `GET /api/v2/stream?…`: the status and the SSE body.
+/// `GET /bs/v1/stream?…`: the status and the SSE body.
 async fn open(server: &Server, query: &str) -> (StatusCode, Sse) {
-    let response = server.send(&format!("/api/v2/stream?{query}")).await;
+    let response = server.send(&format!("/bs/v1/stream?{query}")).await;
     let status = response.status();
     if status == StatusCode::OK {
         assert_eq!(response.headers()[header::CONTENT_TYPE], "text/event-stream");
     }
     let sse = Sse {
         body: Body::new(response.into_body()).into_data_stream(),
-        buffer: String::new(),
+        buffer: Vec::new(),
     };
     (status, sse)
 }
@@ -443,7 +443,7 @@ async fn event(sse: &mut Sse, period: Duration) -> Option<Value> {
 /// An SSE response body, read message by message.
 struct Sse {
     body: axum::body::BodyDataStream,
-    buffer: String,
+    buffer: Vec<u8>,
 }
 
 impl Sse {
@@ -451,13 +451,14 @@ impl Sse {
     async fn message(&mut self, period: Duration) -> Option<String> {
         tokio::time::timeout(period, async {
             loop {
-                if let Some(end) = self.buffer.find("\n\n") {
-                    let message = self.buffer[..end].to_string();
-                    self.buffer.drain(..end + 2);
-                    return Some(message);
+                // HTTP chunks can split a UTF-8 code point. Decode only complete frames.
+                if let Some(end) = self.buffer.windows(2).position(|pair| pair == b"\n\n") {
+                    let mut frame: Vec<_> = self.buffer.drain(..end + 2).collect();
+                    frame.truncate(end);
+                    return Some(String::from_utf8(frame).unwrap());
                 }
                 let chunk = self.body.next().await?.unwrap();
-                self.buffer.push_str(std::str::from_utf8(&chunk).unwrap());
+                self.buffer.extend_from_slice(&chunk);
             }
         })
         .await
@@ -479,7 +480,7 @@ async fn read_scope_snapshot(address: SocketAddr, scope: &str) -> (StatusCode, V
             }
         })
         .collect();
-    let path = format!("/api/v2/nodes{encoded}");
+    let path = format!("/bs/v1/nodes{encoded}");
     let response = send(address, Method::GET, &path, None).await;
     let status = response.status();
     let body = json_of(response).await;

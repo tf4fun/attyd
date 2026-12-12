@@ -44,7 +44,7 @@ fn global_is_the_agent_with_its_nodes() {
     assert_eq!(
         global["sessions"],
         json!({ "s": {
-            "sessionId": "s", "cwd": "/work", "title": null,
+            "sessionId": "s", "cwd": "/work", "title": null, "activityRev": 1,
             "op": { "kind": "open", "status": "completed" },
             "pending": { "interactions": 0, "urlFlows": 0 },
         } })
@@ -90,6 +90,19 @@ fn failed(registry: &mut SessionRegistry, error: ProtocolError) {
 }
 
 #[test]
+fn prompt_head_reports_the_actual_stop_reason() {
+    let (mut op, _) = project::shown_operation(&registry(), &Scope::Session("s".into())).unwrap();
+    op.kind = OperationKind::Prompt;
+    for reason in ["end_turn", "max_tokens", "cancelled"] {
+        op.result = Some(json!({"stopReason": reason}));
+        assert_eq!(split_operation(&op).0.stop_reason.as_deref(), Some(reason));
+    }
+    op.status = OperationStatus::Cancelled;
+    op.result = None;
+    assert_eq!(split_operation(&op).0.stop_reason.as_deref(), Some("cancelled"));
+}
+
+#[test]
 fn the_operation_head_holds_no_input_result_or_error_body() {
     let mut registry = registry();
     failed(&mut registry, ProtocolError::new(ErrorCode::Unavailable, "no connection"));
@@ -97,6 +110,7 @@ fn the_operation_head_holds_no_input_result_or_error_body() {
     let head = at(&tree, "/global/op");
     assert_eq!(head["kind"], "logout");
     assert_eq!(head["status"], "failed");
+    assert_eq!(head["stopReason"], "error");
     assert_eq!(head["cancelRequested"], false);
     assert_eq!(head["error"], json!({ "code": "unavailable" }));
     for body in ["input", "result", "message", "data"] {

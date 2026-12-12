@@ -478,7 +478,7 @@ async fn a_new_sessions_early_messages_are_its_entries_for_reads_and_every_subsc
     assert_eq!(document["live"]["controls"]["info"]["title"], "Welcome");
     let (status, served) = bench
         .get(&format!(
-            "/api/v2/sessions/s/attachments/{}",
+            "/bs/v1/sessions/s/attachments/{}",
             reference["id"].as_str().unwrap()
         ))
         .await;

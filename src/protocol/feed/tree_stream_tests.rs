@@ -129,7 +129,7 @@ fn a_failed_load_ends_the_waiting_paths_with_an_error_summary_and_the_stream_sta
     assert_eq!(end.reason, TreeEndReason::LoadFailed);
     assert_eq!(
         serde_json::to_value(end).unwrap(),
-        json!({ "reason": "load_failed", "error": { "code": "agent_error", "agentCode": -32000 } })
+        json!({ "reason": "load_failed", "final": false, "error": { "code": "agent_error", "agentCode": -32000 } })
     );
     // The subscription stays: the session installed later starts it.
     feed.commit(&registry(), &agent(), 1);

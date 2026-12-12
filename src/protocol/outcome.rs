@@ -118,7 +118,7 @@ pub(crate) fn state_of(tree: &super::tree::Tree, target: &str) -> Option<TargetS
     })
 }
 
-/// The body of `GET /api/v2/targets/{target}/ops/{id}`: the outcome of `request` against the tree,
+/// The body of `GET /bs/v1/targets/{target}/ops/{id}`: the outcome of `request` against the tree,
 /// an admitted one with its record. A session the bridge does not hold is one released since the
 /// client held it; `None` for a target that does not exist.
 pub(crate) fn resolve(tree: &super::tree::Tree, target: &str, request: &Request) -> Option<serde_json::Value> {

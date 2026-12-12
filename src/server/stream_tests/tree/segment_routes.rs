@@ -64,7 +64,7 @@ async fn populated() -> (Server, Link, String, Client, Sse) {
 
 /// Apply the actual HTTP snapshot and verify the value-node hash it advertises.
 async fn node(server: &Server, path: &str, rule: TextRule) -> (Value, Value) {
-    let (status, body) = read(server, &format!("/api/v2/nodes{path}")).await;
+    let (status, body) = read(server, &format!("/bs/v1/nodes{path}")).await;
     assert_eq!(status, StatusCode::OK, "{path}: {body}");
     assert_eq!(body["change"]["path"], path);
     assert_eq!(body["change"]["snapshot"]["base"], Value::Null);
@@ -103,7 +103,7 @@ async fn a_session_named_segments_serves_its_operation_as_a_node() {
     let have = body["change"]["snapshot"]["at"].as_u64().unwrap();
     let (status, unchanged) = read(
         &server,
-        &format!("/api/v2/nodes{OP}?instance={instance}&have={have}"),
+        &format!("/bs/v1/nodes{OP}?instance={instance}&have={have}"),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{unchanged}");
@@ -134,12 +134,13 @@ async fn a_session_named_segments_pages_text_and_still_refuses_bad_segment_reads
         ),
         ("/views/segments/output/latest/text", OUTPUT),
     ] {
-        let base = format!("/api/v2/nodes{position}/segments");
+        let base = format!("/bs/v1/nodes{position}/segments");
         let at = streamed.version(held_path);
+        let instance = streamed.instance.as_deref().unwrap();
         let mut paged = String::new();
         let mut chain = hash::ZERO;
         for index in 0..3 {
-            let (status, body) = read(&server, &format!("{base}/{index}?at={at}")).await;
+            let (status, body) = read(&server, &format!("{base}/{index}?instance={instance}&at={at}")).await;
             assert_eq!(
                 status,
                 StatusCode::OK,
@@ -156,19 +157,22 @@ async fn a_session_named_segments_pages_text_and_still_refuses_bad_segment_reads
             hash::finish_for_tests(paged.len() as u64, &chain),
             hash::text_hash(&long)
         );
-        let (status, body) = read(&server, &format!("{base}/3?at={at}")).await;
+        let (status, body) = read(&server, &format!("{base}/3?instance={instance}&at={at}")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
         assert_eq!(body["error"]["code"], "not_found");
+        let (status, _) = read(&server, &format!("{base}/0?instance=old&at={at}")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
 
         for suffix in [
-            format!("x?at={at}"),
-            format!("-1?at={at}"),
+            format!("x?instance={instance}&at={at}"),
+            format!("-1?instance={instance}&at={at}"),
             "0".to_string(),
-            "0?at=x".to_string(),
-            "0?at=-1".to_string(),
-            format!("0?at={}", u64::MAX),
-            format!("0?at={at}&at={at}"),
-            format!("0?at={at}&unknown=1"),
+            format!("0?at={at}"),
+            format!("0?instance={instance}&at=x"),
+            format!("0?instance={instance}&at=-1"),
+            format!("0?instance={instance}&at={}", u64::MAX),
+            format!("0?instance={instance}&at={at}&at={at}"),
+            format!("0?instance={instance}&at={at}&unknown=1"),
         ] {
             let (status, body) = read(&server, &format!("{base}/{suffix}")).await;
             assert_eq!(

@@ -1,10 +1,61 @@
-//! `GET /api/v2/stream?follow=…` over real HTTP (protocol revision 4 §6): path streams of the
+//! `GET /bs/v1/stream?follow=…` over real HTTP (protocol revision 4 §6): path streams of the
 //! state tree beside the scope streams.
 
 use super::*;
 
 mod late_demand;
 mod segment_routes;
+
+#[tokio::test]
+async fn v1_sse_budget_counts_the_exact_wire_frame_and_ends_on_overflow() {
+    let (server, _link) = Server::start(json!({})).await;
+    let base = "follow=/global&follow=/catalog&profile=stream&checkMs=41&quietMs=17";
+    let (_, mut full) = open(&server, &format!("{base}&maxEvent=65536")).await;
+    let frame = full.message(WAIT).await.unwrap();
+    assert!(frame.starts_with("data:{\"protocol\":\"branchsync/1\",\"schema\":"));
+    assert!(frame.contains("\"base\":null,\"at\":"));
+    let (_, mut small) = open(&server, &format!("{base}&maxEvent=512")).await;
+    let marker = small.message(WAIT).await.unwrap();
+    assert!(marker.len() + 2 <= 512);
+    let event: Value = serde_json::from_str(marker.strip_prefix("data:").unwrap()).unwrap();
+    assert_eq!(event["limits"]["profile"], "stream");
+    assert_eq!(event["limits"]["checkMs"], 41);
+    assert_eq!(event["limits"]["quietMs"], 17);
+    // Two bytes of framing, two fewer digits in maxEvent.
+    assert_eq!(event["overflow"]["bytes"], frame.len());
+    assert_eq!(event["overflow"]["all"], true);
+    assert!(event.get("changes").is_none());
+    assert!(tokio::time::timeout(WAIT, small.body.next()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn batch_poll_conditions_are_independent_and_instance_scoped() {
+    let (server, mut link) = Server::start(json!({})).await;
+    server.create(&mut link, "s").await;
+    let path = "/views/s/device/output";
+    let base = format!("/bs/v1/read?follow=/global/op&follow={path}&window={path}:128");
+    let (status, first) = read(&server, &base).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let instance = first["instance"].as_str().unwrap();
+    let op = &first["results"][0]["snapshot"];
+    let hash = op["hash"].as_str().unwrap();
+    let output = &first["results"][1]["snapshot"];
+    assert_eq!(output["node"]["v"]["text"]["length"], 0);
+    let at = output["at"].as_u64().unwrap();
+    let conditions = format!("{base}&hash=/global/op:{hash}&have={path}:{at}");
+    let (_, same) = read(&server, &format!("{conditions}&instance={instance}")).await;
+    assert_eq!(same["results"][0]["unchanged"], true);
+    assert_eq!(same["results"][0]["at"], op["at"]);
+    assert_eq!(same["results"][1]["hash"], output["hash"]);
+    let (_, wrong) = read(&server, &format!("{conditions}&instance={instance}&hash={path}:{hash}")).await;
+    assert_eq!(wrong["results"][1]["snapshot"]["node"], output["node"]);
+    let (_, foreign) = read(&server, &format!("{conditions}&instance=foreign")).await;
+    assert_eq!(foreign["results"][0]["snapshot"], *op);
+    assert_eq!(foreign["results"][1]["snapshot"], *output);
+    let (_, one) = read(&server, &format!("/bs/v1/nodes/global/op?hash={hash}")).await;
+    assert_eq!(one["unchanged"], true);
+    assert_eq!(one["hash"], hash);
+}
 
 /// The next event that has `changes` or `check`, as a whole.
 async fn next(sse: &mut Sse) -> Value {
@@ -44,7 +95,10 @@ async fn a_stream_with_a_query_that_is_not_one_is_refused() {
         "follow=/global&follow=/global",
         "follow=/sessions/s&follow=/sessions/s/op",
         "follow=/global&have=/global:1",
-        "follow=/global&window=/global:10",
+        "follow=/global&window=/global:0",
+        "follow=/global&maxEvent=511",
+        "follow=/global&profile=unknown",
+        "follow=/global&checkMs=0",
         "follow=/global&cwd=s:/w",
         "follow=/global&bogus=1",
     ] {
@@ -178,12 +232,12 @@ async fn non_node_paths_are_refused_before_a_session_is_loaded_or_observed() {
             &format!("follow={path}&cwd={}", query_scope(&format!("saved:{CWD}"))),
         ).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
-        let (status, body) = read(&server, &format!("/api/v2/nodes{path}?cwd={}", query_scope(CWD))).await;
+        let (status, body) = read(&server, &format!("/bs/v1/nodes{path}?cwd={}", query_scope(CWD))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"]["code"], "invalid_request");
     }
     link.quiet(Duration::from_millis(300)).await;
-    let (_, global) = read(&server, "/api/v2/nodes/global").await;
+    let (_, global) = read(&server, "/bs/v1/nodes/global").await;
     assert!(global["change"]["snapshot"]["node"]["v"]["sessions"].get("saved").is_none());
 }
 
@@ -205,27 +259,26 @@ async fn a_device_pages_through_a_long_message_at_the_version_it_holds() {
     .await;
     let path = "/sessions/s1/entries";
     let deadline = tokio::time::Instant::now() + WAIT;
-    let (rev, at) = loop {
+    let (instance, at) = loop {
         let (_, mut sse) = open(&server, &format!("follow={path}")).await;
         let first = next(&mut sse).await;
         let snapshot = &change(&first, path)["snapshot"];
         if snapshot["node"]["v"].as_array().is_some_and(|entries| !entries.is_empty()) {
-            break (first["rev"].clone(), snapshot["at"].clone());
+            break (first["instance"].as_str().unwrap().to_owned(), snapshot["at"].clone());
         }
         assert!(tokio::time::Instant::now() < deadline, "the message never arrived");
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
-    let _ = rev;
-    let base = "/api/v2/nodes/sessions/s1/entries/0/chunks/0/content/text/segments";
+    let base = "/bs/v1/nodes/sessions/s1/entries/0/chunks/0/content/text/segments";
     let mut paged = String::new();
     for index in 0..3 {
-        let (status, body) = read(&server, &format!("{base}/{index}?at={at}")).await;
+        let (status, body) = read(&server, &format!("{base}/{index}?instance={instance}&at={at}")).await;
         assert_eq!(status, StatusCode::OK, "{index}: {body}");
         assert_eq!(body["before"].as_str().unwrap().len(), 43);
         paged.push_str(body["segment"].as_str().unwrap());
     }
     assert_eq!(paged, long);
-    let (status, body) = read(&server, &format!("{base}/3?at={at}")).await;
+    let (status, body) = read(&server, &format!("{base}/3?instance={instance}&at={at}")).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["code"], "not_found");
 }
@@ -234,14 +287,16 @@ async fn a_device_pages_through_a_long_message_at_the_version_it_holds() {
 async fn a_segment_read_needs_a_version_and_a_text_position() {
     let (server, mut link) = Server::start(json!({})).await;
     server.create(&mut link, "s1").await;
+    let (instance, _, _) = global_held(&server).await;
     for (path, status) in [
-        ("/api/v2/nodes/sessions/s1/entries/0/chunks/0/content/text/segments/0", StatusCode::BAD_REQUEST),
-        ("/api/v2/nodes/sessions/s1/entries/0/chunks/0/content/text/segments/x?at=1", StatusCode::BAD_REQUEST),
-        ("/api/v2/nodes/sessions/s1/entries/0/chunks/0/content/text/segments/0?at=999999", StatusCode::BAD_REQUEST),
-        ("/api/v2/nodes/sessions/s1/entries/0/chunks/0/content/text/segments/0?at=1&at=2", StatusCode::BAD_REQUEST),
-        ("/api/v2/nodes/sessions/s1/controls/segments/0?at=1", StatusCode::NOT_FOUND),
+        ("/bs/v1/nodes/sessions/s1/entries/0/chunks/0/content/text/segments/0", StatusCode::BAD_REQUEST),
+        ("/bs/v1/nodes/sessions/s1/entries/0/chunks/0/content/text/segments/x?at=1", StatusCode::BAD_REQUEST),
+        ("/bs/v1/nodes/sessions/s1/entries/0/chunks/0/content/text/segments/0?at=999999", StatusCode::BAD_REQUEST),
+        ("/bs/v1/nodes/sessions/s1/entries/0/chunks/0/content/text/segments/0?at=1&at=2", StatusCode::BAD_REQUEST),
+        ("/bs/v1/nodes/sessions/s1/controls/segments/0?at=1", StatusCode::NOT_FOUND),
     ] {
-        let (got, body) = read(&server, path).await;
+        let path = path.replace("?at=", &format!("?instance={instance}&at="));
+        let (got, body) = read(&server, &path).await;
         assert_eq!(got, status, "{path}: {body}");
     }
 }
@@ -270,7 +325,7 @@ async fn post(server: &Server, path: &str, body: Value) -> (StatusCode, Value) {
 }
 
 fn resolution(id: &str, expect: &str, instance: &str, at: u64) -> String {
-    format!("/api/v2/targets/global/ops/{id}?expect={expect}&instance={instance}&at={at}")
+    format!("/bs/v1/targets/global/ops/{id}?expect={expect}&instance={instance}&at={at}")
 }
 
 #[tokio::test]
@@ -283,8 +338,8 @@ async fn a_lost_fork_answer_is_resolved_on_its_source_after_another_operation() 
     let snapshot = &change(&first, "/sessions/source")["snapshot"];
     let at = snapshot["at"].as_u64().unwrap();
     let e = snapshot["node"]["v"]["op"]["id"].as_str().unwrap().to_string();
-    let ask = format!("/api/v2/targets/sessions/source/ops/{CREATE}?expect={e}&instance={instance}&at={at}");
-    let (status, _) = post(&server, "/api/v2/targets/sessions/source/ops", json!({
+    let ask = format!("/bs/v1/targets/sessions/source/ops/{CREATE}?expect={e}&instance={instance}&at={at}");
+    let (status, _) = post(&server, "/bs/v1/targets/sessions/source/ops", json!({
         "id": CREATE, "expect": e, "kind": "fork", "args": {},
     })).await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -298,7 +353,7 @@ async fn a_lost_fork_answer_is_resolved_on_its_source_after_another_operation() 
         assert!(tokio::time::Instant::now() < deadline, "fork never completed: {result}");
         tokio::task::yield_now().await;
     }
-    let (status, _) = post(&server, "/api/v2/targets/sessions/source/ops", json!({
+    let (status, _) = post(&server, "/bs/v1/targets/sessions/source/ops", json!({
         "id": OTHER, "expect": CREATE, "kind": "prompt", "args": {"prompt": [text("next")]},
     })).await;
     assert_eq!(status, StatusCode::ACCEPTED);
@@ -309,7 +364,7 @@ async fn a_lost_fork_answer_is_resolved_on_its_source_after_another_operation() 
     assert_eq!(result["record"]["after"], e);
     assert_eq!(result["record"]["kind"], "fork");
     assert_eq!(result["record"]["status"], "completed");
-    let (_, global) = read(&server, "/api/v2/nodes/global").await;
+    let (_, global) = read(&server, "/bs/v1/nodes/global").await;
     let global = &global["change"]["snapshot"]["node"]["v"];
     assert_eq!(global["op"]["id"], global_op);
     assert!(global["ops"].as_array().unwrap().iter().all(|op| op["id"] != CREATE));
@@ -327,10 +382,10 @@ async fn a_write_to_a_target_is_admitted_and_its_outcome_can_be_asked_for() {
     assert_eq!((status, &body), (StatusCode::OK, &json!({ "outcome": "open" })));
 
     let write = json!({"id": CREATE, "expect": e, "kind": "create", "args": {"cwd": CWD}});
-    let (status, body) = post(&server, "/api/v2/targets/global/ops", write.clone()).await;
+    let (status, body) = post(&server, "/bs/v1/targets/global/ops", write.clone()).await;
     assert_eq!((status, &body), (StatusCode::ACCEPTED, &json!({"op": CREATE})));
     // A repeat of the same request is the same operation.
-    let (status, body) = post(&server, "/api/v2/targets/global/ops", write).await;
+    let (status, body) = post(&server, "/bs/v1/targets/global/ops", write).await;
     assert_eq!((status, &body), (StatusCode::ACCEPTED, &json!({"op": CREATE})));
 
     let new = link.request("session/new").await;
@@ -353,17 +408,17 @@ async fn a_request_of_another_instance_is_unknown_restarted_and_bad_reads_are_re
     let (instance, at, e) = global_held(&server).await;
     let (status, body) = read(&server, &resolution(CREATE, &e, "AnotherInstance0000000", at)).await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({ "outcome": "unknown", "reason": "restarted" })));
-    let (status, body) = read(&server, "/api/v2/targets/sessions/ghost/ops/x?expect=e&instance=I&at=1").await;
+    let (status, body) = read(&server, "/bs/v1/targets/sessions/ghost/ops/x?expect=e&instance=I&at=1").await;
     assert_eq!((status, &body), (StatusCode::OK, &json!({ "outcome": "unknown", "reason": "restarted" })));
     let (status, body) = read(&server, &resolution("x", &e, &instance, at).replace("sessions", "sessions")).await;
     assert_eq!((status, body["outcome"].as_str()), (StatusCode::OK, Some("open")));
     for (path, expected) in [
-        (format!("/api/v2/targets/global/ops/x?instance={instance}&at={at}"), StatusCode::BAD_REQUEST),
-        (format!("/api/v2/targets/global/ops/x?expect={e}&at={at}"), StatusCode::BAD_REQUEST),
-        (format!("/api/v2/targets/global/ops/x?expect={e}&instance={instance}&at=zero"), StatusCode::BAD_REQUEST),
-        (format!("/api/v2/targets/global/ops/x?expect={e}&instance={instance}&at=1&bogus=1"), StatusCode::BAD_REQUEST),
-        ("/api/v2/targets/nowhere/ops/x?expect=e&instance=I&at=1".to_string(), StatusCode::BAD_REQUEST),
-        ("/api/v2/targets/global/state/x?expect=e&instance=I&at=1".to_string(), StatusCode::NOT_FOUND),
+        (format!("/bs/v1/targets/global/ops/x?instance={instance}&at={at}"), StatusCode::BAD_REQUEST),
+        (format!("/bs/v1/targets/global/ops/x?expect={e}&at={at}"), StatusCode::BAD_REQUEST),
+        (format!("/bs/v1/targets/global/ops/x?expect={e}&instance={instance}&at=zero"), StatusCode::BAD_REQUEST),
+        (format!("/bs/v1/targets/global/ops/x?expect={e}&instance={instance}&at=1&bogus=1"), StatusCode::BAD_REQUEST),
+        ("/bs/v1/targets/nowhere/ops/x?expect=e&instance=I&at=1".to_string(), StatusCode::BAD_REQUEST),
+        ("/bs/v1/targets/global/state/x?expect=e&instance=I&at=1".to_string(), StatusCode::NOT_FOUND),
     ] {
         let (status, body) = read(&server, &path).await;
         assert_eq!(status, expected, "{path}: {body}");
@@ -375,13 +430,13 @@ async fn a_write_against_an_operation_that_is_not_the_current_one_is_stale_throu
     let (server, _link) = Server::start(json!({})).await;
     let (status, body) = post(
         &server,
-        "/api/v2/targets/global/ops",
+        "/bs/v1/targets/global/ops",
         json!({"id": CREATE, "expect": "NotTheCurrentOp0000000", "kind": "create", "args": {"cwd": CWD}}),
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["error"]["code"], "stale");
-    let (status, _) = post(&server, "/api/v2/targets/nowhere/ops", json!({})).await;
+    let (status, _) = post(&server, "/bs/v1/targets/nowhere/ops", json!({})).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
@@ -395,7 +450,7 @@ async fn a_delayed_prompt_is_open_then_a_repeat_runs_it_once_and_the_delayed_cop
     let instance = first["instance"].as_str().unwrap().to_string();
     let snapshot = &change(&first, path)["snapshot"];
     let (at, e) = (snapshot["at"].as_u64().unwrap(), snapshot["node"]["v"]["id"].as_str().unwrap().to_string());
-    let ask = |id: &str| format!("/api/v2/targets/sessions/s1/ops/{id}?expect={e}&instance={instance}&at={at}");
+    let ask = |id: &str| format!("/bs/v1/targets/sessions/s1/ops/{id}?expect={e}&instance={instance}&at={at}");
 
     // The write is delayed: nothing admitted it yet, so the outcome is open and only a repeat of
     // the same request is allowed.
@@ -403,7 +458,7 @@ async fn a_delayed_prompt_is_open_then_a_repeat_runs_it_once_and_the_delayed_cop
     assert_eq!(body, json!({ "outcome": "open" }));
 
     let write = json!({"id": CREATE, "expect": e, "kind": "prompt", "args": {"prompt": [text("work")]}});
-    let uri = "/api/v2/targets/sessions/s1/ops";
+    let uri = "/bs/v1/targets/sessions/s1/ops";
     let (status, _) = post(&server, uri, write.clone()).await;
     assert_eq!(status, StatusCode::ACCEPTED);
     let prompt = link.request("session/prompt").await;
@@ -426,7 +481,7 @@ async fn a_delayed_prompt_is_open_then_a_repeat_runs_it_once_and_the_delayed_cop
 #[tokio::test]
 async fn a_read_is_what_a_streams_first_event_carries_or_unchanged_for_the_version_held() {
     let (server, _link) = Server::start(json!({})).await;
-    let (status, body) = read(&server, "/api/v2/nodes/global").await;
+    let (status, body) = read(&server, "/bs/v1/nodes/global").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let instance = body["instance"].as_str().unwrap().to_string();
     let snapshot = &body["change"]["snapshot"];
@@ -435,14 +490,14 @@ async fn a_read_is_what_a_streams_first_event_carries_or_unchanged_for_the_versi
     assert_eq!(snapshot["node"]["v"]["agent"]["phase"], "ready");
     let at = snapshot["at"].as_u64().unwrap();
 
-    let (_, body) = read(&server, &format!("/api/v2/nodes/global?instance={instance}&have={at}")).await;
+    let (_, body) = read(&server, &format!("/bs/v1/nodes/global?instance={instance}&have={at}")).await;
     assert_eq!(body["unchanged"], true, "{body}");
     assert!(body.get("change").is_none() && body["rev"].as_u64().is_some());
     // Another instance: whatever the version, the whole path.
-    let (_, body) = read(&server, &format!("/api/v2/nodes/global?instance=AnotherInstance0000000&have={at}")).await;
+    let (_, body) = read(&server, &format!("/bs/v1/nodes/global?instance=AnotherInstance0000000&have={at}")).await;
     assert!(body.get("unchanged").is_none() && body["change"]["snapshot"]["base"] == Value::Null, "{body}");
     // A field of `global` is no node: it could never exist, so it is refused, not reported absent.
-    let (status, body) = read(&server, "/api/v2/nodes/global/agent").await;
+    let (status, body) = read(&server, "/bs/v1/nodes/global/agent").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body["error"]["message"].as_str().unwrap().contains("not a node"), "{body}");
 }
@@ -450,8 +505,8 @@ async fn a_read_is_what_a_streams_first_event_carries_or_unchanged_for_the_versi
 #[tokio::test]
 async fn a_read_with_a_bad_parameter_is_refused() {
     let (server, _link) = Server::start(json!({})).await;
-    for query in ["have=1", "instance=I&have=x", "window=10", "bogus=1", "instance=I&instance=J"] {
-        let (status, body) = read(&server, &format!("/api/v2/nodes/global?{query}")).await;
+    for query in ["have=1", "instance=I&have=x", "window=0", "bogus=1", "instance=I&instance=J"] {
+        let (status, body) = read(&server, &format!("/bs/v1/nodes/global?{query}")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
     }
 }
@@ -459,7 +514,7 @@ async fn a_read_with_a_bad_parameter_is_refused() {
 #[tokio::test]
 async fn a_read_opens_a_session_the_bridge_does_not_hold_with_the_cwd_it_gave() {
     let (server, mut link) = Server::start(json!({"loadSession": true})).await;
-    let (status, body) = read(&server, &format!("/api/v2/nodes/sessions/saved/entries?cwd={}", query_scope(CWD))).await;
+    let (status, body) = read(&server, &format!("/bs/v1/nodes/sessions/saved/entries?cwd={}", query_scope(CWD))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["change"]["end"]["reason"], "absent", "nothing yet: the load is only started");
     let load = link.serve_load("saved", &turns(&[("hello", "hi there")])).await;
@@ -468,7 +523,7 @@ async fn a_read_opens_a_session_the_bridge_does_not_hold_with_the_cwd_it_gave() 
     // Polling goes on until the session is there.
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
-        let (_, body) = read(&server, &format!("/api/v2/nodes/sessions/saved/entries?cwd={}", query_scope(CWD))).await;
+        let (_, body) = read(&server, &format!("/bs/v1/nodes/sessions/saved/entries?cwd={}", query_scope(CWD))).await;
         if let Some(entries) = body["change"]["snapshot"]["node"]["v"].as_array()
             && entries.len() == 2
         {
@@ -488,7 +543,7 @@ async fn a_read_of_a_view_materializes_it_and_a_second_read_finds_it_unchanged()
         json!({"sessionUpdate": "agent_message_chunk", "messageId": "m", "content": text("hello")}),
     )
     .await;
-    let path = "/api/v2/nodes/views/s1/output/latest";
+    let path = "/bs/v1/nodes/views/s1/output/latest";
     let deadline = tokio::time::Instant::now() + WAIT;
     let (instance, at) = loop {
         let (status, body) = read(&server, path).await;
@@ -569,7 +624,7 @@ async fn closing_a_session_ends_its_path_with_closed_for_the_streams_that_follow
 
     let address = server.address;
     let closing = tokio::spawn(async move {
-        send(address, Method::POST, "/api/v2/targets/sessions/s1/actions/close", Some(json!({})))
+        send(address, Method::POST, "/bs/v1/targets/sessions/s1/actions/close", Some(json!({})))
             .await
             .status()
     });
@@ -589,7 +644,7 @@ async fn a_close_the_agent_refuses_ends_nothing() {
 
     let address = server.address;
     let closing = tokio::spawn(async move {
-        send(address, Method::POST, "/api/v2/targets/sessions/s1/actions/close", Some(json!({})))
+        send(address, Method::POST, "/bs/v1/targets/sessions/s1/actions/close", Some(json!({})))
             .await
             .status()
     });
@@ -608,11 +663,11 @@ async fn a_close_the_agent_refuses_ends_nothing() {
 #[tokio::test]
 async fn the_scope_documents_and_the_scope_streams_of_revision_3_are_not_served() {
     let (server, _link) = Server::start(json!({})).await;
-    for path in ["/api/v2/scopes/global", "/api/v2/scopes/session%2Fs"] {
+    for path in ["/bs/v1/scopes/global", "/bs/v1/scopes/session%2Fs"] {
         let response = server.send(path).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
     }
-    let (status, _) = post(&server, "/api/v2/scopes/global/ops", json!({})).await;
+    let (status, _) = post(&server, "/bs/v1/scopes/global/ops", json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     for query in ["scope=global", "scope=global&have=global:e:1", ""] {
         let (status, _) = open(&server, query).await;

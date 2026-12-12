@@ -76,8 +76,10 @@ fn what_names_a_path_not_followed_or_names_it_twice_is_rejected() {
 }
 
 #[test]
-fn a_window_holds_at_least_a_segment() {
-    assert!(error("follow=/global&window=/global:4095").contains("at least 4096"));
+fn a_window_accepts_one_byte() {
+    assert!(error("follow=/global&window=/global:0").contains("no size"));
+    parse("follow=/global&window=/global:1").unwrap();
+    parse("follow=/global&window=/global:128").unwrap();
     parse("follow=/global&window=/global:4096").unwrap();
     assert!(error("follow=/global&window=/global:x").contains("no size"));
 }

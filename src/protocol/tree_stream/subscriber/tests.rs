@@ -35,6 +35,7 @@ fn query(paths: &[&str]) -> StreamQuery {
             .map(|path| Follow { path: path.to_string(), have: None, window: None })
             .collect(),
         cwd: BTreeMap::new(),
+        ..Default::default()
     }
 }
 
@@ -487,13 +488,13 @@ fn an_end_queued_behind_events_reaches_a_slow_subscriber_with_its_reason() {
     pump(&mut subscriber, &mut client);
     let ends = BTreeMap::from([(
         "s".to_string(),
-        End { reason: EndReason::Deleted, error: None },
+        End { reason: EndReason::Deleted, error: None, r#final: false },
     )]);
     let change = committed(&mut tree, root(1, &[("s", session("u", &["a"]))]));
     subscriber.publish(&tree, &change);
     let gone = committed(&mut tree, root(1, &[]));
     subscriber.publish_ended(&tree, &gone, Instant::now(), &ends);
-    subscriber.end_session(&tree, "u", &End { reason: EndReason::LoadFailed, error: None });
+    subscriber.end_session(&tree, "u", &End { reason: EndReason::LoadFailed, error: None, r#final: false });
     subscriber.coalesce(&tree);
     let catch_up = subscriber.next().unwrap();
     let changes = catch_up.changes.as_ref().unwrap();
@@ -621,10 +622,12 @@ fn a_load_failure_keeps_its_first_end_until_the_path_appears_again() {
 
     let agent_error = End {
         reason: EndReason::LoadFailed,
+        r#final: false,
         error: Some(ErrorSummary { code: ErrorCode::AgentError, agent_code: Some(-32600) }),
     };
     let unavailable = End {
         reason: EndReason::LoadFailed,
+        r#final: false,
         error: Some(ErrorSummary { code: ErrorCode::Unavailable, agent_code: None }),
     };
     for published in [false, true] {
@@ -676,7 +679,7 @@ fn a_path_that_ended_for_a_reason_asks_for_nothing_but_is_still_tracked_and_asks
     subscriber.next();
     assert_eq!(subscriber.followed().collect::<Vec<_>>(), ["/sessions/s/op"], "a session still to be loaded is asked for");
 
-    subscriber.end_session(&tree, "s", &End { reason: EndReason::LoadFailed, error: None });
+    subscriber.end_session(&tree, "s", &End { reason: EndReason::LoadFailed, error: None, r#final: false });
     assert_eq!(subscriber.followed().count(), 0, "a failed load is not asked for again");
     assert_eq!(subscriber.tracked().collect::<Vec<_>>(), ["/sessions/s/op"]);
     assert!(matches!(&subscriber.next().unwrap().changes.unwrap()[0], Change::End { .. }));
@@ -694,7 +697,7 @@ fn a_session_that_went_without_a_reason_is_asked_for_again_and_one_that_went_wit
     tree.commit(root(0, &[("s", session("t", &[])), ("u", session("t", &[]))]));
     let mut subscriber = Subscriber::new(&query(&["/sessions/s/entries", "/sessions/u/entries"]), &tree);
     subscriber.next();
-    let ends = BTreeMap::from([("u".to_string(), End { reason: EndReason::Deleted, error: None })]);
+    let ends = BTreeMap::from([("u".to_string(), End { reason: EndReason::Deleted, error: None, r#final: false })]);
     let gone = committed(&mut tree, root(0, &[]));
     subscriber.publish_ended(&tree, &gone, Instant::now(), &ends);
     assert_eq!(subscriber.followed().collect::<Vec<_>>(), ["/sessions/s/entries"], "released: loaded again; deleted: not");

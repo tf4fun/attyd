@@ -54,7 +54,7 @@ fn follow(path: &str) -> String {
 }
 
 fn node_read(path: &str) -> String {
-    format!("/api/v2/nodes{path}?cwd={}", query_scope(CWD))
+    format!("/bs/v1/nodes{path}?cwd={}", query_scope(CWD))
 }
 
 fn has_replay(path: &str, value: &Value) -> bool {
@@ -245,7 +245,7 @@ async fn late_short_reads_keep_the_first_directory_and_demand_through_connection
     // The reference client's next poll reads the operation without repeating the cwd.
     // Both requests finish before initialize is answered: neither can erase the pending
     // directory, and no live HTTP subscriber is left to carry the demand.
-    let (status, body) = read(&server, "/api/v2/nodes/sessions/saved/op").await;
+    let (status, body) = read(&server, "/bs/v1/nodes/sessions/saved/op").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["change"]["end"]["reason"], "absent");
     assert_eq!(
@@ -272,7 +272,7 @@ async fn late_global_and_catalog_reads_and_streams_do_not_start_a_connection() {
     let first = next(&mut sse).await;
     assert!(change(&first, "/global").get("snapshot").is_some());
     assert!(change(&first, "/catalog").get("snapshot").is_some());
-    for path in ["/api/v2/nodes/global", "/api/v2/nodes/catalog"] {
+    for path in ["/bs/v1/nodes/global", "/bs/v1/nodes/catalog"] {
         let (status, body) = read(&server, path).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(body["change"].get("snapshot").is_some(), "{body}");

@@ -31,7 +31,7 @@ fn collect_references(value: &Value, found: &mut Vec<Value>) {
 
 fn attachment_path(session_id: &str, reference: &Value) -> String {
     format!(
-        "/api/v2/sessions/{session_id}/attachments/{}",
+        "/bs/v1/sessions/{session_id}/attachments/{}",
         reference["id"].as_str().unwrap()
     )
 }
@@ -197,7 +197,7 @@ async fn attachments_are_served_while_their_own_session_references_them() {
     let missing = json!({"type": "attachment", "id": "0".repeat(64), "block": "image"});
     assert_unserved(&bench, "s", &missing, "a well-formed missing ID").await;
     let (status, body) = bench
-        .get("/api/v2/sessions/s/attachments/not-an-attachment-id")
+        .get("/bs/v1/sessions/s/attachments/not-an-attachment-id")
         .await;
     invalid(status, &body, "a malformed attachment ID");
     link.quiet(QUIET).await;
@@ -376,7 +376,7 @@ async fn reads_hold_nothing_and_a_released_session_serves_no_attachment() {
         .await;
     assert_unserved(&bench, "saved", &logged[0], "a released session's block").await;
     let (status, body) = bench
-        .get("/api/v2/sessions/saved/files?query=anything")
+        .get("/bs/v1/sessions/saved/files?query=anything")
         .await;
     not_found(status, &body, "a released session's context search");
     link.quiet(QUIET).await;
@@ -406,14 +406,14 @@ fn files_path(session_id: &str, query: &str) -> String {
     let encoded = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("query", query)
         .finish();
-    format!("/api/v2/sessions/{session_id}/files?{encoded}")
+    format!("/bs/v1/sessions/{session_id}/files?{encoded}")
 }
 
 fn content_path(session_id: &str, path: &std::path::Path) -> String {
     let encoded = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("path", path.to_str().unwrap())
         .finish();
-    format!("/api/v2/sessions/{session_id}/files/content?{encoded}")
+    format!("/bs/v1/sessions/{session_id}/files/content?{encoded}")
 }
 
 /// The search matches' absolute paths.
@@ -550,7 +550,7 @@ async fn context_reads_follow_each_sessions_own_workspace() {
         .await;
     not_found(status, &body, "a missing file");
     let (status, body) = bench
-        .get(&format!("/api/v2/sessions/{a}/files/content"))
+        .get(&format!("/bs/v1/sessions/{a}/files/content"))
         .await;
     invalid(status, &body, "a read without a path");
     let (status, body) = bench.get(&files_path(a, "nul\0query")).await;

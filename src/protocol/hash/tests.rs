@@ -94,7 +94,10 @@ fn a_cached_chain_continues_unicode_appends_and_answers_window_boundaries() {
             chain = TextChain::continued(&text, Some(&chain));
             assert_eq!(chain.hash(), text_hash(&text));
             for bytes in [L, L + 1, 3 * L] {
-                assert_eq!(super::super::window::window_cached(&text, bytes, &chain), super::super::window::window(&text, bytes));
+                assert_eq!(
+                    branchsync_core::wire::encode(&super::super::window::window_cached(&text, bytes, &chain)),
+                    branchsync_core::wire::encode(&super::super::window::window(&text, bytes)),
+                );
             }
             for (index, segment) in segments(&text).enumerate() {
                 let (start, end, before) = chain.segment(index).unwrap();
