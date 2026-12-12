@@ -17,7 +17,7 @@ anyhow = "1.0"
 async-tungstenite = { version = "0.35.0", default-features = false, features = ["tokio-rustls-webpki-roots"] }
 axum = "0.8"
 base64 = "0.22"
-branchsync-core = { path = "../branchsync/crates/branchsync-core" }
+branchsync-core = { git = "https://github.com/tf4fun/branchsync.git", rev = "a254d45" }
 clap = { version = "4.5", features = ["derive"] }
 futures = "0.3"
 hyper = { version = "1.11", features = ["client", "http1"] }

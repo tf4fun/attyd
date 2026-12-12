@@ -5,6 +5,7 @@
 // held instance `i` and the target at path version `t`. The rule reads what the tree publishes of
 // the target: its `op`, its `ops` and, for a session, `heldSince`.
 
+import { outcome as resolve, type Evidence, type Outcome as Result } from "@branchsync/client";
 import type { ErrorCode, OperationKind, OperationStatus } from "./protocol";
 
 export interface Logged {
@@ -37,35 +38,17 @@ export interface TargetState {
   ops: readonly Logged[];
 }
 
-export interface Request {
-  id: string;
-  expect: string;
-  instance: string;
-  /** The path version of the target the client held. */
-  at: number;
-}
-
-export type Reason = "restarted" | "released" | "expired";
-
+export interface Request extends Evidence {}
+export type Reason = Extract<Result, { outcome: "unknown" }>["reason"];
+// Keep "open" and "superseded" separately discriminated for Extract<> callers.
 export type Outcome<Record = string> =
-  | { outcome: "admitted"; record: Record }
-  | { outcome: "superseded" }
+  | Exclude<Result<Record>, { outcome: "open" | "superseded" }>
   | { outcome: "open" }
-  | { outcome: "unknown"; reason: Reason };
+  | { outcome: "superseded" };
 
 /** The outcome of `request` against `target`: the rows of the table in order. */
 export function outcome(target: TargetState, request: Request): Outcome {
-  if (target.instance !== request.instance) return { outcome: "unknown", reason: "restarted" };
-  if (target.heldSince !== null && target.heldSince > request.at) {
-    return { outcome: "unknown", reason: "released" };
-  }
-  const admitted = target.ops.find((record) => record.id === request.id);
-  if (admitted !== undefined) return { outcome: "admitted", record: admitted.id };
-  // `e` still being the target's `op` means no operation replaced it, whatever the log says: it is
-  // checked before `superseded`, which must never be answered for a request that may yet be admitted.
-  if (target.op === request.expect) return { outcome: "open" };
-  if (target.ops.some((record) => record.after === request.expect)) return { outcome: "superseded" };
-  return { outcome: "unknown", reason: "expired" };
+  return resolve({ ...target, ops: [...target.ops] }, request);
 }
 
 /** What a client may do next with a request, by its outcome (§9.3). */
