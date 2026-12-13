@@ -15,23 +15,33 @@ export function initializeViewport(): () => void {
       return;
     }
     const height = Math.round(viewport.height);
+    const offsetTop = Math.max(0, Math.round(viewport.offsetTop));
     if (width !== Math.round(viewport.width)) {
       width = Math.round(viewport.width);
       fullHeight = 0;
     }
     fullHeight = Math.max(fullHeight, height);
-    root.style.setProperty("--app-height", `${height}px`);
-    root.style.setProperty("--app-top", `${Math.max(0, Math.round(viewport.offsetTop))}px`);
+    // Only override CSS 100dvh when visualViewport diverges from the layout viewport
+    // (e.g. Safari soft keyboard), keeping standard resizes atomic with CSS media queries.
+    if (Math.abs(window.innerHeight - height) > 1 || offsetTop > 0) {
+      root.style.setProperty("--app-height", `${height}px`);
+      root.style.setProperty("--app-top", `${offsetTop}px`);
+    } else {
+      root.style.removeProperty("--app-height");
+      root.style.removeProperty("--app-top");
+    }
     if (composing && width <= 760 && height < fullHeight * 0.75) root.dataset.keyboard = "open";
     else delete root.dataset.keyboard;
   };
 
   sync();
+  window.addEventListener("resize", sync);
   viewport.addEventListener("resize", sync);
   viewport.addEventListener("scroll", sync);
   document.addEventListener("focusin", sync);
   document.addEventListener("focusout", sync);
   return () => {
+    window.removeEventListener("resize", sync);
     viewport.removeEventListener("resize", sync);
     viewport.removeEventListener("scroll", sync);
     document.removeEventListener("focusin", sync);

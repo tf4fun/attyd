@@ -1829,12 +1829,13 @@ a.attachment-row:hover > strong { text-decoration: underline; text-underline-off
   .thread-agent-icon { display: none; }
   .thread-heading h1 { max-width: none; }
   .session-header { width: calc(100% - 24px); padding: 8px 0; }
-  .session-header:has(.page-navigation), .session-header-main { gap: 8px; }
-  .session-header .workspace-breadcrumbs { display: none; }
-  .session-header .page-back { grid-area: 1 / 1; }
-  .session-header .thread-heading { grid-area: 1 / 2; }
+  .session-header:has(.page-navigation) { gap: 1px 8px; }
+  .session-header-main { gap: 8px; }
+  .session-header .workspace-breadcrumbs { grid-area: 1 / 2; font-size: var(--text-micro); line-height: 1.25; gap: 5px; }
+  .session-header .page-back { grid-area: 1 / 1 / 3 / 2; }
+  .session-header .thread-heading { grid-area: 2 / 2; }
   .session-header h1 { font-size: 16px; line-height: 22px; }
-  .session-header-actions { grid-area: 1 / 3; gap: 0; padding: 2px; }
+  .session-header-actions { grid-area: 1 / 3 / 3 / 4; gap: 0; padding: 2px; }
   .page-icon-button, .thread-actions > summary, .agent-details > summary, .project-refresh { width: 32px; height: 32px; min-height: 32px; }
   .agent-details > summary { width: 40px; gap: 5px; }
   .session-header .thread-heading > div:last-child { width: 100%; }
