@@ -1609,7 +1609,7 @@ a.attachment-row:hover > strong { text-decoration: underline; text-underline-off
 
 @media (max-width: 760px) {
   .thread-search-bar { grid-template-columns: minmax(150px, 1fr) auto; padding-right: 7px; padding-left: 7px; }
-  .conversation-wrap { width: calc(100% - 28px); padding-top: 20px; }
+  .conversation-wrap { width: calc(100% - 28px); padding-top: 20px; padding-bottom: 58px; }
   .message-header .message-meta-actions > button { width: 28px; height: 28px; }
   .tool-title { display: block; }
   .tool-title strong { display: block; width: 100%; }

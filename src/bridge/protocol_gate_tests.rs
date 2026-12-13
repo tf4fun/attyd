@@ -364,7 +364,7 @@ impl Peer {
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for {len} entries of {session_id}: {entries}"
+                "timed out waiting for {len} entries: {entries}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -521,7 +521,7 @@ impl Peer {
         let admission = self
             .write(scope, kind, args)
             .await
-            .unwrap_or_else(|error| panic!("{kind} in {scope} was refused: {error:?}"));
+            .unwrap_or_else(|error| panic!("{kind} was refused: {error:?}"));
         let id = admission.op.clone();
         self.until("the operation is published", |peer| {
             peer.live(scope)["op"]["id"] == id.as_str()
@@ -571,7 +571,7 @@ impl Peer {
     async fn answer(&mut self, scope: &str, interaction: &str, answer: Value) {
         self.answer_resource(scope, interaction, answer)
             .await
-            .unwrap_or_else(|error| panic!("the answer in {scope} was refused: {error:?}"));
+            .unwrap_or_else(|error| panic!("the answer was refused: {error:?}"));
     }
 
     /// Creates `session_id` through a v2 `create` and returns the create's

@@ -204,14 +204,14 @@ impl Peer {
         self.publication.lock().feed.followers(&session(session_id))
     }
 
-    pub(super) async fn until_followers(&self, session_id: &str, count: usize) {
+    pub(super) async fn until_followers(&self, target: &str, count: usize) {
         tokio::time::timeout(WAIT, async {
-            while self.followers(session_id) != count {
+            while self.followers(target) != count {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{session_id} did not reach {count} followers"));
+        .unwrap_or_else(|_| panic!("{target} did not reach {count} followers"));
     }
 
     /// Answers the `session/load` the bridge sends for `session_id` with `replay`.

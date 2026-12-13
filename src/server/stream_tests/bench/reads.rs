@@ -39,8 +39,8 @@ fn attachment_path(session_id: &str, reference: &Value) -> String {
 /// `GET` of `reference` in `session_id` serves the ACP block it names.
 async fn assert_served(bench: &Bench, session_id: &str, reference: &Value, block: &Value) {
     let (status, body) = bench.get(&attachment_path(session_id, reference)).await;
-    assert_eq!(status, StatusCode::OK, "{session_id}: {reference}: {body}");
-    assert_eq!(&body, block, "{session_id}: the block {reference} names");
+    assert_eq!(status, StatusCode::OK, "attachment {reference}: {body}");
+    assert_eq!(&body, block, "attachment block {reference} mismatch");
 }
 
 async fn assert_unserved(bench: &Bench, session_id: &str, reference: &Value, what: &str) {
@@ -431,11 +431,11 @@ async fn assert_reads(bench: &Bench, session_id: &str, path: &std::path::Path, c
     assert_eq!(
         status,
         StatusCode::OK,
-        "{session_id} reads {path:?}: {body}"
+        "context read {path:?}: {body}"
     );
     assert_eq!(
         body["attachment"]["block"]["resource"]["text"], content,
-        "{session_id} reads {path:?}: {body}"
+        "context read {path:?}: {body}"
     );
     assert_eq!(body["attachment"]["block"]["type"], "resource", "{body}");
 }
