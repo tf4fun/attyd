@@ -368,7 +368,7 @@ impl Server {
         while self.read(&scope).await.0 != StatusCode::OK {
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "{scope} was not created"
+                "target scope was not created"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

@@ -139,7 +139,9 @@ async function startTerminal(sessionId: string, name: string): Promise<void> {
     command: process.execPath,
     args: [
       "-e",
-      `const fs = require("node:fs"); process.stdout.write("TERM ${name} ready\\n"); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(finish)})) { process.stdout.write("TERM ${name} done\\n"); clearInterval(timer); } }, 25);`,
+      "const fs = require(\"node:fs\"); const [name, finish] = process.argv.slice(1); process.stdout.write(\`TERM \${name} ready\\n\`); const timer = setInterval(() => { if (fs.existsSync(finish)) { process.stdout.write(\`TERM \${name} done\\n\`); clearInterval(timer); } }, 25);",
+      name,
+      finish,
     ],
   });
   terminals.set(name, { sessionId, terminalId: terminal.terminalId });

@@ -625,7 +625,7 @@ fn app_router(options: &Options, bridge: Arc<BridgeHub>) -> Router {
         .route("/bs/v1/nodes/{*node}", get(read_node))
         .route("/bs/v1/targets/{*target}", get(read_target).post(write_target))
         .fallback(move |request: Request| frontend(dev_proxy.clone(), request))
-        .layer(DefaultBodyLimit::disable())
+        .layer(DefaultBodyLimit::max(MAX_JSON_BODY_BYTES))
         .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .layer(middleware::from_fn_with_state(
@@ -827,9 +827,16 @@ fn path_segment(segment: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+/// Maximum accepted HTTP request body size (64 MiB — accommodates inline
+/// prompt attachments while bounding deserialization memory).
+const MAX_JSON_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// A write's JSON body. Its media type is exactly `application/json`, in
 /// any case, with optional parameters.
 fn json_body(headers: &HeaderMap, body: &[u8]) -> Result<serde_json::Value, Response> {
+    if body.len() > MAX_JSON_BODY_BYTES {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+    }
     let json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
