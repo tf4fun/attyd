@@ -1,10 +1,9 @@
 import type { TFunction } from "i18next";
-import type { ToolCall, ToolCallContent, ToolKind } from "@agentclientprotocol/sdk";
+import type { ToolCall, ToolKind } from "@agentclientprotocol/sdk";
 import {
   Check,
   ChevronRight,
   CircleAlert,
-  CircleMinus,
   FilePenLine,
   FileSearch,
   Globe2,
@@ -18,7 +17,7 @@ import {
 } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "../../i18n";
-import type { TimelineItem } from "../../lib/state";
+import type { TimelineItem, ViewToolCallContent } from "../../lib/state";
 import type { TerminalSnapshot } from "../../../../shared/bridge";
 import { ContentBlockView } from "./content-block";
 import { DebugInfoButton, DebugInfoPanel, StructuredData } from "./debug-info";
@@ -47,7 +46,7 @@ export function ToolCallCard({
   const { t } = useTranslation("cards");
   const { call } = item;
   const Icon = kindIcons[call.kind ?? "other"] ?? Wrench;
-  const status = item.cancelled ? "cancelled" : call.status;
+  const status = call.status;
   const live = status == null || status === "pending" || status === "in_progress";
   const [open, setOpen] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
@@ -59,7 +58,7 @@ export function ToolCallCard({
   const content = call.content ?? [];
   const visibleContent = visibleToolContents(content);
   const annotations = content.flatMap((item, index) =>
-    item.type === "content" && item.content.annotations
+    item.type === "content" && "annotations" in item.content && item.content.annotations
       ? [{ index, ...item.content.annotations }]
       : []
   );
@@ -126,55 +125,60 @@ export function ToolCallCard({
         </span>
       </header>
       <div id={bodyId} className="tool-body" data-thread-searchable hidden={!open}>
-        {call.rawInput !== undefined ? (
-          <section className="tool-data-section tool-input">
-            <header>{t("tool.input")}</header>
-            <StructuredData value={call.rawInput} />
-          </section>
-        ) : null}
-        <section className="tool-data-section tool-output">
-          <header>{t("tool.output")}</header>
-          {visibleContent.length > 0 ? (
-            <>
-              <div className="tool-output-content">
-                {visibleContent.map(({ item, index }) => (
-                  <ToolContentView key={index} content={item} terminalSnapshots={terminalSnapshots} />
-                ))}
+        {/* A closed body is not rendered: long outputs cost nothing until opened. */}
+        {open ? (
+          <>
+            {call.rawInput !== undefined ? (
+              <section className="tool-data-section tool-input">
+                <header>{t("tool.input")}</header>
+                <StructuredData value={call.rawInput} />
+              </section>
+            ) : null}
+            <section className="tool-data-section tool-output">
+              <header>{t("tool.output")}</header>
+              {visibleContent.length > 0 ? (
+                <>
+                  <div className="tool-output-content">
+                    {visibleContent.map(({ item, index }) => (
+                      <ToolContentView key={index} content={item} terminalSnapshots={terminalSnapshots} />
+                    ))}
+                  </div>
+                  {call.rawOutput !== undefined ? (
+                    <details className="tool-additional-output">
+                      <summary><ChevronRight size={12} />{t("tool.additionalOutput")}</summary>
+                      <StructuredData value={call.rawOutput} />
+                    </details>
+                  ) : null}
+                </>
+              ) : call.rawOutput !== undefined ? (
+                <StructuredData value={call.rawOutput} />
+              ) : (
+                <p className="tool-output-empty">{emptyOutputMessage(status, t)}</p>
+              )}
+            </section>
+            <footer className={debugOpen ? "message-meta message-meta-open component-debug-meta" : "message-meta component-debug-meta"}>
+              <div className="message-meta-actions">
+                <DebugInfoButton
+                  expanded={debugOpen}
+                  label={t("tool.info")}
+                  onClick={() => setDebugOpen((value) => !value)}
+                />
               </div>
-              {call.rawOutput !== undefined ? (
-                <details className="tool-additional-output">
-                  <summary><ChevronRight size={12} />{t("tool.additionalOutput")}</summary>
-                  <StructuredData value={call.rawOutput} />
-                </details>
-              ) : null}
-            </>
-          ) : call.rawOutput !== undefined ? (
-            <StructuredData value={call.rawOutput} />
-          ) : (
-            <p className="tool-output-empty">{emptyOutputMessage(status, t)}</p>
-          )}
-        </section>
-        <footer className={debugOpen ? "message-meta message-meta-open component-debug-meta" : "message-meta component-debug-meta"}>
-          <div className="message-meta-actions">
-            <DebugInfoButton
-              expanded={debugOpen}
-              label={t("tool.info")}
-              onClick={() => setDebugOpen((value) => !value)}
-            />
-          </div>
-          <DebugInfoPanel
-            label={t("tool.debugInfo")}
-            hidden={!debugOpen}
-            entries={[
-              { label: t("tool.callId"), value: call.toolCallId, format: "text" },
-              ...(call.name ? [{ label: t("tool.name"), value: call.name, format: "text" as const }] : []),
-              ...(call.locations?.length ? [{ label: t("tool.locations"), value: call.locations }] : []),
-              ...(annotations.length ? [{ label: t("tool.annotations"), value: annotations }] : []),
-              ...(terminals.length ? [{ label: t("tool.terminals"), value: terminals }] : []),
-              { label: t("tool.events"), value: item.raw },
-            ]}
-          />
-        </footer>
+              <DebugInfoPanel
+                label={t("tool.debugInfo")}
+                hidden={!debugOpen}
+                entries={[
+                  { label: t("tool.callId"), value: call.toolCallId, format: "text" },
+                  ...(call.name ? [{ label: t("tool.name"), value: call.name, format: "text" as const }] : []),
+                  ...(call.locations?.length ? [{ label: t("tool.locations"), value: call.locations }] : []),
+                  ...(annotations.length ? [{ label: t("tool.annotations"), value: annotations }] : []),
+                  ...(terminals.length ? [{ label: t("tool.terminals"), value: terminals }] : []),
+                  { label: t("tool.events"), value: item.raw },
+                ]}
+              />
+            </footer>
+          </>
+        ) : null}
       </div>
     </section>
   );
@@ -185,22 +189,19 @@ function toolKindLabel(kind: ToolKind | undefined, t: TFunction<"cards">): strin
   return t(`tool.kind.${kind}`);
 }
 
-function emptyOutputMessage(status: ToolCall["status"] | "cancelled", t: TFunction<"cards">): string {
-  if (status === "cancelled") return t("tool.empty.cancelled");
+function emptyOutputMessage(status: ToolCall["status"], t: TFunction<"cards">): string {
   if (status === "completed") return t("tool.empty.completed");
   if (status === "failed") return t("tool.empty.failed");
   return status === "in_progress" ? t("tool.empty.waitingOutput") : t("tool.empty.waitingTool");
 }
 
-function ToolStatus({ status }: { status: ToolCall["status"] | "cancelled" }) {
+function ToolStatus({ status }: { status: ToolCall["status"] }) {
   const { t } = useTranslation("cards");
   const state = status ?? "pending";
   const label = t(`tool.status.${state}`);
   return (
     <span className={`tool-status tool-status-${state}`} aria-label={t("tool.statusLabel", { status: label })}>
-      {state === "cancelled" ? (
-        <CircleMinus className="status-icon" size={14} aria-hidden="true" />
-      ) : state === "completed" ? (
+      {state === "completed" ? (
         <Check className="status-icon complete" size={14} aria-hidden="true" />
       ) : state === "failed" ? (
         <CircleAlert className="status-icon failed" size={14} aria-hidden="true" />
@@ -214,7 +215,7 @@ function ToolStatus({ status }: { status: ToolCall["status"] | "cancelled" }) {
   );
 }
 
-export function visibleToolContents(content: ToolCallContent[]) {
+export function visibleToolContents(content: ViewToolCallContent[]) {
   return content.flatMap((item, index) =>
     item.type === "content" && item.content.type === "text" && item.content.text.trim().length === 0
       ? []
@@ -226,7 +227,7 @@ export function ToolContentView({
   content,
   terminalSnapshots,
 }: {
-  content: ToolCallContent;
+  content: ViewToolCallContent;
   terminalSnapshots: TerminalSnapshot[];
 }) {
   const { t } = useTranslation("cards");

@@ -21,7 +21,6 @@ use tokio::sync::mpsc;
 pub(crate) struct RequestOwner {
     pub epoch: String,
     pub session_id: Option<String>,
-    pub incarnation: Option<u64>,
     pub operation_id: String,
     pub attempt_id: Option<String>,
 }
@@ -236,6 +235,14 @@ impl<Event: Send + 'static> OrderedIngress<Event> {
         Ok(result)
     }
 
+    /// The owner and method of a pending request, read in wire order before
+    /// a later response can remove it.
+    pub(crate) fn pending_request(&self, request_id: &RequestId) -> Option<(RequestOwner, String)> {
+        let pending = self.inner.pending.lock().ok()?;
+        let reservation = pending.get(request_id)?;
+        Some((reservation.owner.clone(), reservation.method.clone()))
+    }
+
     /// Call from on_receive_dispatch. Unregistered responses and other dispatches are
     /// declined. A failed event delivery still routes the RPC response before returning
     /// its explicit error, so the original SDK waiter cannot remain parked indefinitely.
@@ -360,7 +367,6 @@ mod tests {
         RequestOwner {
             epoch: "epoch".into(),
             session_id: Some("session".into()),
-            incarnation: Some(7),
             operation_id: operation_id.into(),
             attempt_id: None,
         }
@@ -645,7 +651,6 @@ mod tests {
             .connect_with(transport, async move |connection| {
                 let mut creation_owner = owner("new-session");
                 creation_owner.session_id = None;
-                creation_owner.incarnation = None;
                 let reservation = ingress
                     .try_reserve(RequestClass::Control, creation_owner)
                     .unwrap();

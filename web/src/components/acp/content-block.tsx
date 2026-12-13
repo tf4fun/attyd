@@ -10,17 +10,28 @@ import {
   Paperclip,
   UserRound,
 } from "lucide-react";
-import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useTranslation } from "../../i18n";
 import { safeHttpUrl } from "../../lib/safe-url";
-import { attachmentHref } from "../../lib/hosted-attachment";
+import { useAttachedBlock, useBlockUrl } from "../../lib/attachments";
+import type { AttachmentRef, PromptBlock } from "../../../../shared/protocol";
 import { validateContentBlockSemantics } from "../../../../shared/content-validation";
 import { assertNever } from "../../../../shared/exhaustive";
 
+const remarkPlugins = [remarkGfm];
+
+/**
+ * Markdown parsed once per text: a re-render with the same text, as every
+ * timeline update causes, reuses the rendered tree instead of parsing again.
+ */
+export const MarkdownText = memo(function MarkdownText({ text }: { text: string }) {
+  return <Markdown remarkPlugins={remarkPlugins}>{text}</Markdown>;
+});
+
 export function ContentBlocks({ blocks, presentation = "message" }: {
-  blocks: ContentBlock[];
+  blocks: PromptBlock[];
   presentation?: "message" | "prompt";
 }) {
   return (
@@ -36,10 +47,16 @@ export function ContentBlockView({
   block,
   presentation = "message",
 }: {
-  block: ContentBlock;
+  block: PromptBlock;
   presentation?: "message" | "tool" | "prompt";
 }) {
   switch (block.type) {
+    case "attachment":
+      return (
+        <div className={`content-block content-block-${block.block}`}>
+          <AttachmentReference reference={block} presentation={presentation} />
+        </div>
+      );
     case "text":
       return (
         <ContentBlockFrame block={block} showAnnotations={presentation !== "tool"}>
@@ -48,12 +65,12 @@ export function ContentBlockView({
           ) : presentation === "tool" ? (
             <div className="structured-scalar structured-markdown">
               <div className="markdown">
-                <Markdown remarkPlugins={[remarkGfm]}>{block.text}</Markdown>
+                <MarkdownText text={block.text} />
               </div>
             </div>
           ) : (
             <div className="markdown">
-              <Markdown remarkPlugins={[remarkGfm]}>{block.text}</Markdown>
+              <MarkdownText text={block.text} />
             </div>
           )}
         </ContentBlockFrame>
@@ -78,7 +95,6 @@ function PromptText({ text }: { text: string }) {
   const contentRef = useRef<HTMLDivElement>(null);
   const [collapsible, setCollapsible] = useState(false);
   const [expanded, setExpanded] = useState(false);
-  const markdown = useMemo(() => <Markdown remarkPlugins={[remarkGfm]}>{text}</Markdown>, [text]);
   useLayoutEffect(() => {
     const body = bodyRef.current;
     const content = contentRef.current;
@@ -118,7 +134,7 @@ function PromptText({ text }: { text: string }) {
           }
         }}
       >
-        <div className="prompt-text-content markdown" ref={contentRef}>{markdown}</div>
+        <div className="prompt-text-content markdown" ref={contentRef}><MarkdownText text={text} /></div>
       </div>
       {collapsible ? (
         <button
@@ -223,13 +239,46 @@ function formatBytes(value: number, language: string | undefined): string {
   return `${amount.toLocaleString(language, { maximumFractionDigits: 1 })} ${unit}`;
 }
 
-function Attachment({ block, tool }: {
+/**
+ * An attachment the log or the running prompt names by reference (protocol
+ * §3.1). Its block is read through the session's attachment read; an image an
+ * Agent replied with is shown inline, everything else as a chip that opens the
+ * read bytes locally.
+ */
+function AttachmentReference({ reference, presentation }: {
+  reference: AttachmentRef;
+  presentation: "message" | "tool" | "prompt";
+}) {
+  const { t } = useTranslation("cards");
+  const block = useAttachedBlock(reference);
+  const local = useBlockUrl(block);
+  if (block?.type === "image" && presentation === "message" && local != null && !local.download) {
+    return <img className="content-image" src={local.url} alt={attachmentName(block.uri ?? undefined, block.mimeType)} />;
+  }
+  if (block != null) {
+    return <Attachment block={block} tool={presentation === "tool"} localHref={local?.url} localDownload={local?.download} />;
+  }
+  const name = attachmentName(reference.uri, reference.mimeType ?? "application/octet-stream");
+  return (
+    <span className={`attachment-chip${presentation === "tool" ? " attachment-row" : ""}`} aria-label={name}
+      aria-disabled="true" title={[name, reference.uri, reference.mimeType].filter(Boolean).join("\n")}>
+      {presentation === "tool" ? <File size={12} aria-hidden="true" /> : <Paperclip size={14} aria-hidden="true" />}
+      <strong>{name}</strong>
+      <small>{t(`content.attachmentKind.${reference.block}`)}</small>
+    </span>
+  );
+}
+
+function Attachment({ block, tool, localHref, localDownload }: {
   block: Extract<ContentBlock, { type: "image" | "audio" | "resource" | "resource_link" }>;
   tool: boolean;
+  /** An object URL with the bytes of a block read by reference. */
+  localHref?: string;
+  /** Whether that URL may only be downloaded: it would run as a document (`useBlockUrl`). */
+  localDownload?: boolean;
 }) {
   const { t, i18n } = useTranslation("cards");
-  const hostedHref = attachmentHref(block);
-  const href = hostedHref ?? (block.type === "resource_link" ? safeHttpUrl(block.uri) : undefined);
+  const href = localHref ?? (block.type === "resource_link" ? safeHttpUrl(block.uri) : undefined);
   const resource = block.type === "resource" ? block.resource : block;
   const uri = "uri" in resource ? resource.uri ?? undefined : undefined;
   const text = "text" in resource ? resource.text : undefined;
@@ -248,7 +297,7 @@ function Attachment({ block, tool }: {
     validateContentBlockSemantics(block);
   } catch { valid = false; }
   const Icon = !valid ? CircleAlert
-    : block.type === "resource_link" && !hostedHref && !(tool && uri?.startsWith("file:")) ? Link2
+    : block.type === "resource_link" && !localHref && !(tool && uri?.startsWith("file:")) ? Link2
     : tool ? File : Paperclip;
   const contents = (
     <>
@@ -272,8 +321,10 @@ function Attachment({ block, tool }: {
     title,
     "aria-description": title,
   };
+  const download = localHref != null && localDownload ? name : undefined;
   return href && valid
-    ? <a {...props} href={href} target="_blank" rel="noopener noreferrer" aria-label={t("content.openNamed", { name })}>{contents}</a>
+    ? <a {...props} href={href} target="_blank" rel="noopener noreferrer" download={download}
+      aria-label={t("content.openNamed", { name })}>{contents}</a>
     : <span {...props} aria-label={name} aria-disabled="true">{contents}</span>;
 }
 

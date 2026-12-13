@@ -1,40 +1,30 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::session_mirror::TurnOverlay;
+use crate::protocol::SessionControls;
+use crate::protocol::documents::OperationKind;
+use crate::protocol::op::OpSlot;
+use crate::protocol::registry::TurnEnd;
 use crate::session_registry::{SessionEntry, SessionRegistry};
-use crate::session_state::{MirrorError, SessionAdmission, SessionState, TurnAdmission};
+use crate::session_state::{MirrorError, SessionAdmission, SessionState};
 
 #[cfg(test)]
 pub(crate) use crate::session_registry::SessionRegistry as RuntimeState;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RuntimeSnapshot {
-    pub epoch: String,
-    pub through_seq: u64,
-    pub connection_revision: u64,
-    pub sessions: BTreeMap<String, SessionRuntime>,
-    pub request_elicitations: BTreeMap<String, PendingInteraction>,
-    pub request_url_flows: BTreeMap<String, UrlFlow>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// A test's read of one session's live state.
+#[cfg(test)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionRuntime {
     pub session_id: String,
-    pub incarnation: u64,
-    pub revision: u64,
     pub cwd: String,
-    pub session: Value,
-    pub control_state: BTreeMap<String, Value>,
+    pub controls: SessionControls,
     pub lifecycle: SessionLifecycle,
     pub active_turn: Option<ActiveTurn>,
     pub operation: Option<SessionOperationState>,
@@ -42,62 +32,32 @@ pub(crate) struct SessionRuntime {
     pub elicitations: BTreeMap<String, PendingInteraction>,
     pub url_flows: BTreeMap<String, UrlFlow>,
     pub terminals: BTreeMap<String, Value>,
-    // View header fields let a downstream hub build a reset recovery hint
-    // without holding the mirror's private session state.
-    #[serde(rename = "baselineRevision")]
-    pub history_revision: Option<String>,
-    pub phase: crate::session_state::MirrorPhase,
-    pub sync_error: Option<String>,
 }
 
 /// Mutable live resources and lifecycle. Operation and turn execution belong to SessionState.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct SessionLiveState {
-    pub revision: u64,
     pub cwd: PathBuf,
-    pub session: Value,
-    pub control_state: BTreeMap<String, Value>,
     pub lifecycle: SessionLifecycle,
     pub permissions: BTreeMap<String, PendingInteraction>,
     pub elicitations: BTreeMap<String, PendingInteraction>,
     pub url_flows: BTreeMap<String, UrlFlow>,
     pub terminals: BTreeMap<String, Value>,
-    // Mirror view headers captured at the last commit so a journal snapshot or
-    // hub reset only ever exposes the published view, never uncommitted state.
-    pub history_revision: Option<String>,
-    pub phase: crate::session_state::MirrorPhase,
-    pub sync_error: Option<String>,
+    /// Released terminals whose output a timeline entry still embeds: no
+    /// handle, only the frozen snapshot (memory model §8.3). Kept apart from
+    /// `terminals`, whose entries have a handle and make the session busy.
+    pub frozen_terminals: BTreeMap<String, Value>,
     resolved_permissions: VecDeque<String>,
     resolved_elicitations: VecDeque<String>,
     resolved_url_flows: VecDeque<String>,
     released_terminals: VecDeque<String>,
     attachment_candidate: Vec<Value>,
-    attachment_candidate_bytes: usize,
-}
-
-impl SessionLiveState {
-    pub(crate) fn modes(&self) -> Option<&Value> {
-        self.session.get("modes").filter(|value| !value.is_null())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn current_mode_id(&self) -> Option<&str> {
-        self.control_state
-            .get("current_mode_update")
-            .and_then(|update| update.get("currentModeId"))
-            .or_else(|| self.modes().and_then(|modes| modes.get("currentModeId")))
-            .and_then(Value::as_str)
-    }
-
-    pub(crate) fn config_options(&self) -> &Value {
-        static EMPTY: Value = Value::Array(Vec::new());
-        self.control_state
-            .get("config_option_update")
-            .and_then(|update| update.get("configOptions"))
-            .or_else(|| self.session.get("configOptions"))
-            .filter(|value| value.is_array())
-            .unwrap_or(&EMPTY)
-    }
+    /// The protocol v2 operation this session's `live.op` shows.
+    pub(crate) op: OpSlot,
+    /// The reduced controls (protocol §4.5).
+    pub(crate) controls: SessionControls,
+    /// The `create` or `fork` that installed the session (protocol §4.3).
+    pub(crate) origin: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -112,6 +72,7 @@ pub(crate) enum SessionLifecycle {
     Uncertain,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ActiveTurn {
@@ -184,7 +145,6 @@ pub(crate) struct PendingInteraction {
     pub interaction_id: String,
     pub request: Value,
     pub operation_id: Option<String>,
-    pub responding_operation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -201,69 +161,18 @@ pub(crate) struct UrlFlow {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum UrlFlowStatus {
     Waiting,
+    /// The Agent completed it (`elicitation/complete`); it stays until dismissed.
     Completed,
+    /// The Agent connection ended while it waited; it stays until dismissed.
+    Ended,
+    /// Settles a flow by removing it: a dismissal, or the end of its scope.
     Cancelled,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct RuntimeDelta {
-    pub epoch: String,
-    pub seq: u64,
-    pub scope_revision: Option<u64>,
-    pub change: RuntimeChange,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub(crate) enum RuntimeChange {
-    ConnectionUpsert {
-        request_elicitations: BTreeMap<String, PendingInteraction>,
-        request_url_flows: BTreeMap<String, UrlFlow>,
-    },
-    SessionUpsert {
-        session: Box<SessionRuntime>,
-    },
-    SessionControlUpdated {
-        session_id: String,
-        incarnation: u64,
-        revision: u64,
-        key: String,
-        update: Value,
-        history_revision: Option<String>,
-        phase: crate::session_state::MirrorPhase,
-        sync_error: Option<String>,
-    },
-    TurnUpdateAppended {
-        session_id: String,
-        incarnation: u64,
-        revision: u64,
-        operation_id: String,
-        update: Value,
-    },
-    TerminalUpdated {
-        session_id: String,
-        incarnation: u64,
-        revision: u64,
-        terminal_id: String,
-        terminal: Value,
-    },
-    SessionRemoved {
-        session_id: String,
-        incarnation: u64,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InteractionResolution {
     Applied,
     AlreadyResolved,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InteractionResponseStart {
-    Applied,
-    Duplicate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,17 +201,14 @@ pub(crate) enum TerminalUpsert {
 pub(crate) enum RuntimeEffect {
     CancelPermissionResponder {
         session_id: String,
-        incarnation: u64,
         interaction_id: String,
     },
     CancelElicitationResponder {
         session_id: Option<String>,
-        incarnation: Option<u64>,
         interaction_id: String,
     },
     AbortUrlFlow {
         session_id: Option<String>,
-        incarnation: Option<u64>,
         elicitation_id: String,
         registration_id: String,
     },
@@ -316,7 +222,6 @@ pub(crate) enum RuntimeEffect {
 pub(crate) enum RuntimeStateError {
     EpochMismatch,
     UnknownSession,
-    StaleIncarnation,
     BusySession,
     NoActiveTurn,
     OperationMismatch,
@@ -326,152 +231,13 @@ pub(crate) enum RuntimeStateError {
     InteractionCollision,
 }
 
-/// A journaled delta plus its serialized length, so a release or retirement
-/// does not have to serialize the payload a second time to keep `bytes` exact.
-#[derive(Serialize)]
-struct JournalDelta {
-    #[serde(flatten)]
-    delta: RuntimeDelta,
-    #[serde(skip)]
-    bytes: usize,
-}
-
-/// Retains the published delta suffix without owning session business state.
-/// The caller supplies committed changes and decides when a turn is retired.
-pub(crate) struct RuntimeJournal {
-    seq: u64,
-    deltas: VecDeque<JournalDelta>,
-    bytes: usize,
-}
-
-impl RuntimeJournal {
-    pub(crate) fn new() -> Self {
-        Self {
-            seq: 0,
-            deltas: VecDeque::new(),
-            bytes: 0,
-        }
-    }
-
-    fn through_seq(&self) -> u64 {
-        self.seq
-    }
-
-    fn deltas_after(&self, seq: u64) -> Option<Vec<RuntimeDelta>> {
-        if seq > self.seq {
-            return None;
-        }
-        let first = self
-            .deltas
-            .front()
-            .map_or(self.seq + 1, |entry| entry.delta.seq);
-        if seq.saturating_add(1) < first {
-            return None;
-        }
-        Some(
-            self.deltas
-                .iter()
-                .filter(|entry| entry.delta.seq > seq)
-                .map(|entry| entry.delta.clone())
-                .collect(),
-        )
-    }
-
-    fn commit(&mut self, epoch: &str, scope_revision: Option<u64>, change: RuntimeChange) {
-        self.seq = self.seq.wrapping_add(1).max(1);
-        let delta = RuntimeDelta {
-            epoch: epoch.to_string(),
-            seq: self.seq,
-            scope_revision,
-            change,
-        };
-        let bytes = serialized_len(&delta);
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.deltas.push_back(JournalDelta { delta, bytes });
-    }
-
-    /// Drop the contiguous prefix that a successful publication covered.
-    /// Unpublished records must stay so a later flush can still deliver them.
-    fn release_through(&mut self, seq: u64) {
-        while let Some(entry) = self.deltas.front() {
-            if entry.delta.seq > seq {
-                break;
-            }
-            let bytes = entry.bytes;
-            self.deltas.pop_front();
-            self.bytes = self.bytes.saturating_sub(bytes);
-        }
-    }
-
-    fn retire_turn_payload(&mut self, session_id: &str, incarnation: u64, operation_id: &str) {
-        // A journal suffix must remain sequence-contiguous. Removing only this session's entries
-        // would leave holes when sessions interleave, so invalidate the whole prefix through the
-        // last delta that could own this turn's payload.
-        let discard_through = self
-            .deltas
-            .iter()
-            .filter(|entry| match &entry.delta.change {
-                RuntimeChange::SessionUpsert { session } => {
-                    session.session_id == session_id && session.incarnation == incarnation
-                }
-                RuntimeChange::SessionControlUpdated { .. } => false,
-                RuntimeChange::TurnUpdateAppended {
-                    session_id: delta_session_id,
-                    incarnation: delta_incarnation,
-                    operation_id: delta_operation_id,
-                    ..
-                } => {
-                    (delta_session_id == session_id && *delta_incarnation == incarnation)
-                        || delta_operation_id == operation_id
-                }
-                RuntimeChange::TerminalUpdated { .. }
-                | RuntimeChange::ConnectionUpsert { .. }
-                | RuntimeChange::SessionRemoved { .. } => false,
-            })
-            .map(|entry| entry.delta.seq)
-            .max();
-        if let Some(discard_through) = discard_through {
-            while self
-                .deltas
-                .front()
-                .is_some_and(|entry| entry.delta.seq <= discard_through)
-            {
-                self.deltas.pop_front();
-            }
-        }
-        self.bytes = self.deltas.iter().map(|entry| entry.bytes).sum();
-    }
-}
-
 impl SessionRegistry {
     pub(crate) fn epoch(&self) -> &str {
         &self.epoch
     }
 
-    pub(crate) fn snapshot(&self) -> RuntimeSnapshot {
-        RuntimeSnapshot {
-            epoch: self.epoch.clone(),
-            through_seq: self.journal.through_seq(),
-            connection_revision: self.connection_revision,
-            sessions: self
-                .sessions
-                .iter()
-                .filter_map(|(id, _state)| self.session(id).map(|session| (id.clone(), session)))
-                .collect(),
-            request_elicitations: self.request_elicitations.clone(),
-            request_url_flows: self.request_url_flows.clone(),
-        }
-    }
-
-    pub(crate) fn deltas_after(&self, seq: u64) -> Option<Vec<RuntimeDelta>> {
-        self.journal.deltas_after(seq)
-    }
-
-    pub(crate) fn release_published_runtime(&mut self, seq: u64) {
-        self.journal.release_through(seq);
-    }
-
-    /// Build a disposable wire projection from the one mutable session owner.
+    /// A test's read of one session's live state.
+    #[cfg(test)]
     pub(crate) fn session(&self, session_id: &str) -> Option<SessionRuntime> {
         let state = &self.sessions.get(session_id)?.state;
         let live = state.live.as_ref()?;
@@ -485,15 +251,9 @@ impl SessionRegistry {
         }
         Some(SessionRuntime {
             session_id: state.session_id.clone(),
-            incarnation: state.incarnation,
-            revision: live.revision,
             cwd: live.cwd.to_string_lossy().into_owned(),
-            session: live.session.clone(),
-            control_state: live.control_state.clone(),
+            controls: live.controls.clone(),
             lifecycle: live.lifecycle.clone(),
-            history_revision: live.history_revision.clone(),
-            phase: live.phase,
-            sync_error: live.sync_error.clone(),
             active_turn: state.active_turn.as_ref().and_then(|turn| {
                 turn.execution.as_ref().map(|execution| ActiveTurn {
                     operation_id: execution.rpc_operation_id.clone(),
@@ -521,6 +281,37 @@ impl SessionRegistry {
         self.effects.drain(..).collect()
     }
 
+    /// Protocol v2: a session the previous Agent connection held, which a
+    /// subscription still needs, starts this connection held, with the log it
+    /// had and its waiting `load` (protocol S6, §5.4).
+    pub(crate) fn seed_waiting(
+        &mut self,
+        waiting: crate::protocol::registry::WaitingSession,
+    ) -> Result<(), RuntimeStateError> {
+        let epoch = self.epoch.clone();
+        self.open_session(
+            &epoch,
+            waiting.session_id.clone(),
+            waiting.cwd,
+            waiting.controls,
+        )?;
+        self.register_new(waiting.session_id.clone());
+        let entry = self
+            .sessions
+            .get_mut(&waiting.session_id)
+            .expect("the session was opened");
+        entry.state.timeline = waiting.timeline;
+        entry.state.history = waiting.history;
+        entry.state.timeline_epoch = waiting.timeline_epoch;
+        entry
+            .state
+            .live
+            .as_mut()
+            .expect("an open session is live")
+            .op = waiting.op;
+        Ok(())
+    }
+
     pub(crate) fn open_new_with_replay(
         &mut self,
         expected_epoch: &str,
@@ -528,15 +319,9 @@ impl SessionRegistry {
         cwd: impl Into<PathBuf>,
         session: Value,
         replay: Vec<Value>,
-    ) -> Result<u64, RuntimeStateError> {
-        let control_state = extract_control_state(replay);
-        self.open_session(
-            expected_epoch,
-            session_id.into(),
-            cwd.into(),
-            session,
-            control_state,
-        )
+    ) -> Result<(), RuntimeStateError> {
+        let controls = settle_controls(replay, &session);
+        self.open_session(expected_epoch, session_id.into(), cwd.into(), controls)
     }
 
     pub(crate) fn start_attachment(
@@ -546,7 +331,7 @@ impl SessionRegistry {
         cwd: impl Into<PathBuf>,
         operation_id: impl Into<String>,
         kind: SessionOperationKind,
-    ) -> Result<u64, RuntimeStateError> {
+    ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
         if !matches!(
             kind,
@@ -569,30 +354,29 @@ impl SessionRegistry {
         }) {
             return Err(RuntimeStateError::BusySession);
         }
-        self.next_incarnation = self.next_incarnation.wrapping_add(1).max(1);
-        let incarnation = self.next_incarnation;
+        let cwd: PathBuf = cwd.into();
+        let op = OpSlot::running(
+            OperationKind::Load,
+            serde_json::json!({ "cwd": cwd.to_string_lossy() }),
+        );
         self.install_live(
             &session_id,
-            incarnation,
             SessionLiveState {
-                revision: 0,
-                cwd: cwd.into(),
-                session: Value::Null,
-                control_state: BTreeMap::new(),
+                cwd,
                 lifecycle: SessionLifecycle::Attaching,
                 permissions: BTreeMap::new(),
                 elicitations: BTreeMap::new(),
                 url_flows: BTreeMap::new(),
                 terminals: BTreeMap::new(),
+                frozen_terminals: BTreeMap::new(),
                 resolved_permissions: VecDeque::new(),
                 resolved_elicitations: VecDeque::new(),
                 resolved_url_flows: VecDeque::new(),
                 released_terminals: VecDeque::new(),
                 attachment_candidate: Vec::new(),
-                attachment_candidate_bytes: 0,
-                history_revision: None,
-                phase: crate::session_state::MirrorPhase::Ready,
-                sync_error: None,
+                op,
+                controls: SessionControls::default(),
+                origin: None,
             },
         );
         self.sessions
@@ -606,29 +390,28 @@ impl SessionRegistry {
             uncertainty_reason: None,
         });
 
-        self.commit_session(&session_id);
-        Ok(incarnation)
+        Ok(())
     }
 
     pub(crate) fn start_reload(
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: impl Into<String>,
         kind: SessionOperationKind,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        if kind != SessionOperationKind::Load {
+        if !matches!(
+            kind,
+            SessionOperationKind::Load | SessionOperationKind::Resume
+        ) {
             return Err(RuntimeStateError::OperationMismatch);
         }
         let operation_id = operation_id.into();
-        if self
-            .operation_in_use_except_reserved(&operation_id, Some((session_id, incarnation, kind)))
-        {
+        if self.operation_in_use_except_reserved(&operation_id, Some((session_id, kind))) {
             return Err(RuntimeStateError::OperationCollision);
         }
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         if owner.operation.is_none() {
             owner
                 .can_begin(SessionAdmission::Attachment)
@@ -649,7 +432,7 @@ impl SessionRegistry {
             })
             || !session.permissions.is_empty()
             || !session.elicitations.is_empty()
-            || !session.url_flows.is_empty()
+            || session.url_flows.values().any(|flow| flow.status == UrlFlowStatus::Waiting)
             || !session.terminals.is_empty()
             || !session.attachment_candidate.is_empty()
         {
@@ -661,9 +444,8 @@ impl SessionRegistry {
             stage: "reloading".to_string(),
             uncertainty_reason: None,
         });
-        session.attachment_candidate_bytes = 0;
+        self.begin_session_operation(session_id, kind);
 
-        self.commit_session(session_id);
         Ok(())
     }
 
@@ -671,11 +453,10 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         update: Value,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         let session = owner.live.as_mut().expect("live owner checked");
         let collecting_attachment = session.lifecycle == SessionLifecycle::Attaching
             && owner.operation.as_ref().is_some_and(|operation| {
@@ -687,7 +468,11 @@ impl SessionRegistry {
             });
         let collecting_reload = session.lifecycle == SessionLifecycle::Active
             && owner.operation.as_ref().is_some_and(|operation| {
-                operation.stage == "reloading" && operation.kind == SessionOperationKind::Load
+                operation.stage == "reloading"
+                    && matches!(
+                        operation.kind,
+                        SessionOperationKind::Load | SessionOperationKind::Resume
+                    )
             });
         if !collecting_attachment && !collecting_reload {
             return Err(RuntimeStateError::OperationMismatch);
@@ -695,10 +480,7 @@ impl SessionRegistry {
         let Some(update) = retain_control_update(update) else {
             return Ok(());
         };
-        let bytes = serialized_len(&update);
         session.attachment_candidate.push(update);
-        session.attachment_candidate_bytes =
-            session.attachment_candidate_bytes.saturating_add(bytes);
         Ok(())
     }
 
@@ -706,30 +488,35 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         response: Value,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let response = retain_session_metadata(session_id, response);
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         let session = owner.live.as_mut().expect("live owner checked");
         if session.lifecycle != SessionLifecycle::Active
             || owner.operation.as_ref().is_none_or(|operation| {
                 operation.operation_id != operation_id
-                    || operation.kind != SessionOperationKind::Load
+                    || !matches!(
+                        operation.kind,
+                        SessionOperationKind::Load | SessionOperationKind::Resume
+                    )
                     || operation.stage != "reloading"
             })
         {
             return Err(RuntimeStateError::OperationMismatch);
         }
         let candidate = std::mem::take(&mut session.attachment_candidate);
-        session.attachment_candidate_bytes = 0;
-        session.control_state = extract_control_state(candidate);
-        session.session = response;
+        session.controls = settle_controls(candidate, &response);
         owner.operation = None;
+        // Reload retains the allocation's other resources, but acknowledgements
+        // admitted against the previous installation no longer own its controls.
+        self.resources_mut(session_id)
+            .expect("the reloaded session owns its resources")
+            .control_requests
+            .clear();
+        self.complete_session_operation(session_id, SessionOperationKind::Load, &Value::Null);
 
-        self.commit_session(session_id);
         Ok(())
     }
 
@@ -737,43 +524,41 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
-        _error: Value,
+        error: Value,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         let session = owner.live.as_mut().expect("live owner checked");
         if session.lifecycle != SessionLifecycle::Active
             || owner.operation.as_ref().is_none_or(|operation| {
                 operation.operation_id != operation_id
-                    || operation.kind != SessionOperationKind::Load
+                    || !matches!(
+                        operation.kind,
+                        SessionOperationKind::Load | SessionOperationKind::Resume
+                    )
                     || operation.stage != "reloading"
             })
         {
             return Err(RuntimeStateError::OperationMismatch);
         }
         session.attachment_candidate.clear();
-        session.attachment_candidate_bytes = 0;
         owner.operation = None;
+        self.fail_session_operation(session_id, SessionOperationKind::Load, &error);
 
-        self.commit_session(session_id);
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn complete_attachment(
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         kind: SessionOperationKind,
         response: Value,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let response = retain_session_metadata(session_id, response);
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         let session = owner.live.as_mut().expect("live owner checked");
         if session.lifecycle != SessionLifecycle::Attaching
             || owner.operation.as_ref().is_none_or(|operation| {
@@ -787,30 +572,25 @@ impl SessionRegistry {
             return Err(RuntimeStateError::OperationMismatch);
         }
         let candidate = std::mem::take(&mut session.attachment_candidate);
-        let controls = extract_control_state(candidate);
-        session.attachment_candidate_bytes = 0;
-        session.control_state.extend(controls);
-        session.session = response;
+        session.controls = settle_controls(candidate, &response);
         session.lifecycle = SessionLifecycle::Active;
         owner.operation = None;
+        self.complete_session_operation(session_id, kind, &Value::Null);
 
-        self.commit_session(session_id);
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn fail_attachment(
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         kind: SessionOperationKind,
-        _error: Value,
+        error: Value,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
         {
-            let owner = self.require_live_owner(session_id, incarnation)?;
+            let owner = self.live_owner(session_id)?;
             let session = owner.live.as_ref().expect("live owner checked");
             if session.lifecycle != SessionLifecycle::Attaching
                 || owner.operation.as_ref().is_none_or(|operation| {
@@ -820,16 +600,15 @@ impl SessionRegistry {
                 return Err(RuntimeStateError::OperationMismatch);
             }
         }
-        self.require_live_owner_mut(session_id, incarnation)?
-            .operation = None;
+        self.live_owner_mut(session_id)?.operation = None;
         let mut session = self
-            .take_live_for_retirement(session_id, incarnation)
+            .take_live_for_retirement(session_id)
             .ok_or(RuntimeStateError::UnknownSession)?;
-        let effects = drain_session_liveness(session_id, incarnation, &mut session);
+        let effects = drain_session_liveness(session_id, &mut session);
 
         self.effects.extend(effects);
+        self.fail_session_load(session_id, &error);
 
-        self.commit_removal(session_id, incarnation);
         Ok(())
     }
 
@@ -839,25 +618,22 @@ impl SessionRegistry {
         session_id: impl Into<String>,
         cwd: impl Into<PathBuf>,
         session: Value,
-        source: (&str, u64),
+        source_session_id: &str,
         target_replay: Option<Vec<Value>>,
-    ) -> Result<u64, RuntimeStateError> {
+    ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let (source_session_id, source_incarnation) = source;
         {
-            let source = self.require_live(source_session_id, source_incarnation)?;
+            let source = self
+                .live_owner(source_session_id)?
+                .live
+                .as_ref()
+                .expect("live owner checked");
             if source.lifecycle != SessionLifecycle::Active {
                 return Err(RuntimeStateError::SessionNotActive);
             }
         }
-        let control_state = target_replay.map_or_else(BTreeMap::new, extract_control_state);
-        self.open_session(
-            expected_epoch,
-            session_id.into(),
-            cwd.into(),
-            session,
-            control_state,
-        )
+        let controls = settle_controls(target_replay.unwrap_or_default(), &session);
+        self.open_session(expected_epoch, session_id.into(), cwd.into(), controls)
     }
 
     fn open_session(
@@ -865,9 +641,8 @@ impl SessionRegistry {
         expected_epoch: &str,
         session_id: String,
         cwd: PathBuf,
-        session: Value,
-        control_state: BTreeMap<String, Value>,
-    ) -> Result<u64, RuntimeStateError> {
+        controls: SessionControls,
+    ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
         if self.sessions.get(&session_id).is_some_and(|entry| {
             let state = &entry.state;
@@ -879,55 +654,40 @@ impl SessionRegistry {
         }) {
             return Err(RuntimeStateError::BusySession);
         }
-        self.next_incarnation = self.next_incarnation.wrapping_add(1).max(1);
-        let incarnation = self.next_incarnation;
-        let session = retain_session_metadata(&session_id, session);
         self.install_live(
             &session_id,
-            incarnation,
             SessionLiveState {
-                revision: 0,
                 cwd,
-                session,
-                control_state,
                 lifecycle: SessionLifecycle::Active,
                 permissions: BTreeMap::new(),
                 elicitations: BTreeMap::new(),
                 url_flows: BTreeMap::new(),
                 terminals: BTreeMap::new(),
+                frozen_terminals: BTreeMap::new(),
                 resolved_permissions: VecDeque::new(),
                 resolved_elicitations: VecDeque::new(),
                 resolved_url_flows: VecDeque::new(),
                 released_terminals: VecDeque::new(),
                 attachment_candidate: Vec::new(),
-                attachment_candidate_bytes: 0,
-                history_revision: None,
-                phase: crate::session_state::MirrorPhase::Ready,
-                sync_error: None,
+                op: OpSlot::completed(OperationKind::Open, serde_json::json!({})),
+                controls,
+                origin: None,
             },
         );
-        self.commit_session(&session_id);
-        Ok(incarnation)
+        Ok(())
     }
 
     /// Atomically admit a canonical turn and publish its live projection before Agent dispatch.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn admit_session_turn(
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
-        expected_history_revision: &str,
         client_intent_id: &str,
         prompt: Vec<Value>,
-    ) -> Result<TurnAdmission, SessionTurnError> {
+    ) -> Result<String, SessionTurnError> {
         self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner(session_id, incarnation)?;
-        if let Some(duplicate) =
-            owner.check_turn_admission(expected_history_revision, client_intent_id, &prompt)?
-        {
-            return Ok(duplicate);
-        }
+        let owner = self.live_owner(session_id)?;
+        owner.can_begin(SessionAdmission::Prompt)?;
         if owner.live.as_ref().expect("live owner checked").lifecycle != SessionLifecycle::Active {
             return Err(RuntimeStateError::SessionNotActive.into());
         }
@@ -937,25 +697,17 @@ impl SessionRegistry {
         if self.operation_in_use(client_intent_id) {
             return Err(RuntimeStateError::OperationCollision.into());
         }
-        let admission = self.start_turn(
-            session_id,
-            incarnation,
-            expected_history_revision,
-            client_intent_id,
-            prompt,
-        )?;
-        self.commit_session(session_id);
-        Ok(admission)
+        let operation_id = self.start_turn(session_id, client_intent_id, prompt)?;
+        Ok(operation_id)
     }
 
     /// A runtime reducer fixture: installs a turn in the same canonical overlay,
-    /// without inventing a second runtime tail or requiring a history baseline.
+    /// without inventing a second runtime tail.
     #[cfg(test)]
     pub(crate) fn start_prompt(
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: impl Into<String>,
         prompt: Vec<Value>,
     ) -> Result<String, RuntimeStateError> {
@@ -964,29 +716,18 @@ impl SessionRegistry {
         if self.operation_in_use(&operation_id) {
             return Err(RuntimeStateError::OperationCollision);
         }
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         if owner.live.as_ref().expect("live owner checked").lifecycle != SessionLifecycle::Active {
             return Err(RuntimeStateError::SessionNotActive);
         }
         if owner.turn_execution().is_some() || owner.operation.is_some() {
             return Err(RuntimeStateError::BusySession);
         }
-        let old_bytes = owner.active_overlay_bytes;
         owner.active_turn = None;
         owner.phase = crate::session_state::MirrorPhase::Ready;
-        let revision = owner
-            .history_revision
-            .get_or_insert_with(|| "runtime-fixture".to_string())
-            .clone();
         owner
-            .admit_turn(operation_id.clone(), &revision, &operation_id, prompt)
+            .admit_turn(operation_id.clone(), &operation_id, prompt)
             .map_err(|_| RuntimeStateError::BusySession)?;
-        let new_bytes = owner.active_overlay_bytes;
-        self.overlay_bytes = self
-            .overlay_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        self.commit_session(session_id);
         Ok(operation_id)
     }
 
@@ -995,63 +736,34 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         update: Value,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         let turn = owner
             .active_turn
             .as_mut()
             .ok_or(RuntimeStateError::NoActiveTurn)?;
-        let execution = turn
-            .execution
+        turn.execution
             .as_ref()
             .ok_or(RuntimeStateError::NoActiveTurn)?;
-        let operation_id = execution.rpc_operation_id.clone();
         turn.updates = Arc::new(fold_shared_active_turn_update(&turn.updates, &update)?);
-        self.commit_turn_update(session_id, incarnation, operation_id, update);
         Ok(())
     }
 
-    pub(crate) fn project_turn_update(
-        &mut self,
-        expected_epoch: &str,
-        session_id: &str,
-        incarnation: u64,
-        overlay: &TurnOverlay,
-        update: Value,
-    ) -> Result<(), RuntimeStateError> {
-        self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner(session_id, incarnation)?;
-        let turn = owner
-            .active_turn
-            .as_ref()
-            .ok_or(RuntimeStateError::NoActiveTurn)?;
-        let execution = turn
-            .execution
-            .as_ref()
-            .ok_or(RuntimeStateError::NoActiveTurn)?;
-        if turn.operation_id != overlay.operation_id
-            || execution.rpc_operation_id != overlay.client_intent_id
-        {
-            return Err(RuntimeStateError::OperationMismatch);
-        }
-        let operation_id = execution.rpc_operation_id.clone();
-        self.commit_turn_update(session_id, incarnation, operation_id, update);
-        Ok(())
-    }
-
+    /// A later control update (protocol §4.5).
     pub(crate) fn update_control_state(
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
-        key: impl Into<String>,
         update: Value,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let session = self.require_live_mut(session_id, incarnation)?;
+        let session = self
+            .live_owner_mut(session_id)?
+            .live
+            .as_mut()
+            .expect("live owner checked");
         if !matches!(
             session.lifecycle,
             SessionLifecycle::Active
@@ -1060,13 +772,7 @@ impl SessionRegistry {
         ) {
             return Err(RuntimeStateError::SessionNotActive);
         }
-        let key = key.into();
-        let update = fold_control_update(session.control_state.get(&key), update);
-        if session.control_state.get(&key) == Some(&update) {
-            return Ok(());
-        }
-        session.control_state.insert(key.clone(), update.clone());
-        self.commit_control_update(session_id, incarnation, key, update);
+        session.controls.fold_update(&update);
         Ok(())
     }
 
@@ -1074,14 +780,12 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         response: Value,
         replay: Vec<Value>,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let response = retain_session_metadata(session_id, response);
-        let controls = extract_control_state(replay);
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let controls = settle_controls(replay, &response);
+        let owner = self.live_owner_mut(session_id)?;
         let session = owner.live.as_mut().expect("live owner checked");
         if session.lifecycle != SessionLifecycle::Active
             || owner
@@ -1091,9 +795,7 @@ impl SessionRegistry {
         {
             return Err(RuntimeStateError::BusySession);
         }
-        session.session = response;
-        session.control_state = controls;
-        self.commit_session(session_id);
+        session.controls = controls;
         Ok(())
     }
 
@@ -1101,10 +803,9 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         let execution = owner
             .active_turn
             .as_mut()
@@ -1114,7 +815,7 @@ impl SessionRegistry {
             return Ok(());
         }
         execution.cancel_requested = true;
-        self.commit_session(session_id);
+        self.request_session_cancel(session_id);
         Ok(())
     }
 
@@ -1122,17 +823,15 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         response: Value,
     ) -> Result<(), RuntimeStateError> {
-        drop(response);
         self.seal_turn(
             expected_epoch,
             session_id,
-            incarnation,
             operation_id,
             TurnTerminal { lifecycle: None },
+            TurnEnd::Completed(&response),
         )
     }
 
@@ -1140,17 +839,15 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         error: Value,
     ) -> Result<(), RuntimeStateError> {
-        drop(error);
         self.seal_turn(
             expected_epoch,
             session_id,
-            incarnation,
             operation_id,
             TurnTerminal { lifecycle: None },
+            TurnEnd::Failed(&error),
         )
     }
 
@@ -1158,19 +855,18 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         reason: impl Into<String>,
     ) -> Result<(), RuntimeStateError> {
-        drop(reason.into());
+        let reason = reason.into();
         self.seal_turn(
             expected_epoch,
             session_id,
-            incarnation,
             operation_id,
             TurnTerminal {
                 lifecycle: Some(SessionLifecycle::Uncertain),
             },
+            TurnEnd::Uncertain(&reason),
         )
     }
 
@@ -1178,31 +874,14 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         terminal: TurnTerminal,
+        end: TurnEnd<'_>,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
-        let retired = session_live::seal_turn(owner, operation_id, terminal)?;
-        self.effects
-            .extend(retired.permissions.into_iter().map(|interaction_id| {
-                RuntimeEffect::CancelPermissionResponder {
-                    session_id: session_id.to_string(),
-                    incarnation: incarnation,
-                    interaction_id,
-                }
-            }));
-        self.effects
-            .extend(retired.elicitations.into_iter().map(|interaction_id| {
-                RuntimeEffect::CancelElicitationResponder {
-                    session_id: Some(session_id.to_string()),
-                    incarnation: Some(incarnation),
-                    interaction_id,
-                }
-            }));
-        self.drop_turn_delivery_payload(session_id, incarnation, operation_id);
-        self.commit_session(session_id);
+        let owner = self.live_owner_mut(session_id)?;
+        session_live::seal_turn(owner, operation_id, terminal)?;
+        self.end_session_turn(session_id, end);
         Ok(())
     }
 
@@ -1210,12 +889,11 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         interaction_id: impl Into<String>,
         request: Value,
     ) -> Result<InteractionUpsert, RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         let active_operation = owner
             .turn_execution()
             .map(|execution| execution.rpc_operation_id.clone());
@@ -1227,7 +905,6 @@ impl SessionRegistry {
             active_operation,
         )?;
         if outcome == InteractionUpsert::Inserted {
-            self.commit_session(session_id);
         }
         Ok(outcome)
     }
@@ -1236,56 +913,12 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         interaction_id: &str,
     ) -> Result<InteractionResolution, RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let session = self.require_live_mut(session_id, incarnation)?;
+        let session = self.require_live_mut(session_id)?;
         let outcome = session_live::resolve_permission(session, interaction_id)?;
         if outcome == InteractionResolution::Applied {
-            self.commit_session(session_id);
-        }
-        Ok(outcome)
-    }
-
-    pub(crate) fn begin_permission_response(
-        &mut self,
-        expected_epoch: &str,
-        session_id: &str,
-        incarnation: u64,
-        interaction_id: &str,
-        operation_id: impl Into<String>,
-    ) -> Result<InteractionResponseStart, RuntimeStateError> {
-        self.require_epoch(expected_epoch)?;
-        let operation_id = operation_id.into();
-        let operation_in_use = self.operation_in_use(&operation_id);
-        let session = self.require_live_mut(session_id, incarnation)?;
-        let outcome = session_live::begin_permission_response(
-            session,
-            interaction_id,
-            operation_id,
-            operation_in_use,
-        )?;
-        if outcome == InteractionResponseStart::Applied {
-            self.commit_session(session_id);
-        }
-        Ok(outcome)
-    }
-
-    pub(crate) fn complete_permission_response(
-        &mut self,
-        expected_epoch: &str,
-        session_id: &str,
-        incarnation: u64,
-        interaction_id: &str,
-        operation_id: &str,
-    ) -> Result<InteractionResolution, RuntimeStateError> {
-        self.require_epoch(expected_epoch)?;
-        let session = self.require_live_mut(session_id, incarnation)?;
-        let outcome =
-            session_live::complete_permission_response(session, interaction_id, operation_id)?;
-        if outcome == InteractionResolution::Applied {
-            self.commit_session(session_id);
         }
         Ok(outcome)
     }
@@ -1293,15 +926,15 @@ impl SessionRegistry {
     pub(crate) fn upsert_elicitation(
         &mut self,
         expected_epoch: &str,
-        scope: Option<(&str, u64)>,
+        scope: Option<&str>,
         interaction_id: impl Into<String>,
         request: Value,
     ) -> Result<InteractionUpsert, RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
         let interaction_id = interaction_id.into();
         match scope {
-            Some((session_id, incarnation)) => {
-                let owner = self.require_live_owner_mut(session_id, incarnation)?;
+            Some(session_id) => {
+                let owner = self.live_owner_mut(session_id)?;
                 let session = owner.live.as_mut().expect("live owner checked");
                 if session
                     .resolved_elicitations
@@ -1330,10 +963,8 @@ impl SessionRegistry {
                         interaction_id,
                         request,
                         operation_id: active_operation,
-                        responding_operation_id: None,
                     },
                 );
-                self.commit_session(session_id);
             }
             None => {
                 if self
@@ -1356,10 +987,8 @@ impl SessionRegistry {
                         interaction_id,
                         request,
                         operation_id: None,
-                        responding_operation_id: None,
                     },
                 );
-                self.commit_connection();
             }
         }
         Ok(InteractionUpsert::Inserted)
@@ -1368,15 +997,15 @@ impl SessionRegistry {
     pub(crate) fn resolve_elicitation(
         &mut self,
         expected_epoch: &str,
-        scope: Option<(&str, u64)>,
+        scope: Option<&str>,
         interaction_id: &str,
         accepted_url_id: Option<&str>,
     ) -> Result<InteractionResolution, RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
         match scope {
-            Some((session_id, incarnation)) => {
+            Some(session_id) => {
                 if self
-                    .require_live(session_id, incarnation)?
+                    .require_live(session_id)?
                     .resolved_elicitations
                     .iter()
                     .any(|resolved| resolved == interaction_id)
@@ -1388,7 +1017,7 @@ impl SessionRegistry {
                 {
                     return Err(RuntimeStateError::InteractionCollision);
                 }
-                let session = self.require_live_mut(session_id, incarnation)?;
+                let session = self.require_live_mut(session_id)?;
                 let pending = session
                     .elicitations
                     .remove(interaction_id)
@@ -1409,7 +1038,6 @@ impl SessionRegistry {
                         },
                     );
                 }
-                self.commit_session(session_id);
             }
             None => {
                 if self
@@ -1446,125 +1074,22 @@ impl SessionRegistry {
                         },
                     );
                 }
-                self.commit_connection();
             }
         }
         Ok(InteractionResolution::Applied)
     }
 
-    pub(crate) fn begin_elicitation_response(
-        &mut self,
-        expected_epoch: &str,
-        scope: Option<(&str, u64)>,
-        interaction_id: &str,
-        operation_id: impl Into<String>,
-    ) -> Result<InteractionResponseStart, RuntimeStateError> {
-        self.require_epoch(expected_epoch)?;
-        let operation_id = operation_id.into();
-        let responding_operation_id = match scope {
-            Some((session_id, incarnation)) => self
-                .require_live(session_id, incarnation)?
-                .elicitations
-                .get(interaction_id)
-                .ok_or(RuntimeStateError::UnknownInteraction)?
-                .responding_operation_id
-                .as_deref(),
-            None => self
-                .request_elicitations
-                .get(interaction_id)
-                .ok_or(RuntimeStateError::UnknownInteraction)?
-                .responding_operation_id
-                .as_deref(),
-        };
-        match responding_operation_id {
-            Some(existing) if existing == operation_id => {
-                return Ok(InteractionResponseStart::Duplicate);
-            }
-            Some(_) => return Err(RuntimeStateError::InteractionCollision),
-            None => {}
-        }
-        if self.operation_in_use(&operation_id) {
-            return Err(RuntimeStateError::OperationCollision);
-        }
-
-        match scope {
-            Some((session_id, incarnation)) => {
-                self.require_live_mut(session_id, incarnation)?
-                    .elicitations
-                    .get_mut(interaction_id)
-                    .ok_or(RuntimeStateError::UnknownInteraction)?
-                    .responding_operation_id = Some(operation_id);
-                self.commit_session(session_id);
-            }
-            None => {
-                self.request_elicitations
-                    .get_mut(interaction_id)
-                    .ok_or(RuntimeStateError::UnknownInteraction)?
-                    .responding_operation_id = Some(operation_id);
-                self.commit_connection();
-            }
-        }
-        Ok(InteractionResponseStart::Applied)
-    }
-
-    pub(crate) fn complete_elicitation_response(
-        &mut self,
-        expected_epoch: &str,
-        scope: Option<(&str, u64)>,
-        interaction_id: &str,
-        operation_id: &str,
-        accepted_url_id: Option<&str>,
-    ) -> Result<InteractionResolution, RuntimeStateError> {
-        self.require_epoch(expected_epoch)?;
-        let already_resolved = match scope {
-            Some((session_id, incarnation)) => self
-                .require_live(session_id, incarnation)?
-                .resolved_elicitations
-                .iter()
-                .any(|resolved| resolved == interaction_id),
-            None => self
-                .resolved_request_elicitations
-                .iter()
-                .any(|resolved| resolved == interaction_id),
-        };
-        if already_resolved {
-            return Ok(InteractionResolution::AlreadyResolved);
-        }
-        let responding_operation_id = match scope {
-            Some((session_id, incarnation)) => self
-                .require_live(session_id, incarnation)?
-                .elicitations
-                .get(interaction_id)
-                .ok_or(RuntimeStateError::UnknownInteraction)?
-                .responding_operation_id
-                .as_deref(),
-            None => self
-                .request_elicitations
-                .get(interaction_id)
-                .ok_or(RuntimeStateError::UnknownInteraction)?
-                .responding_operation_id
-                .as_deref(),
-        };
-        if responding_operation_id != Some(operation_id) {
-            return Err(RuntimeStateError::OperationMismatch);
-        }
-        self.resolve_elicitation(expected_epoch, scope, interaction_id, accepted_url_id)
-    }
-
     pub(crate) fn settle_url_registration(
         &mut self,
         expected_epoch: &str,
-        scope: Option<(&str, u64)>,
+        scope: Option<&str>,
         elicitation_id: &str,
         registration_id: &str,
         status: UrlFlowStatus,
     ) -> Result<UrlFlowResolution, RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
         let flow = match scope {
-            Some((session_id, incarnation)) => self
-                .require_live(session_id, incarnation)?
-                .url_flows
-                .get(elicitation_id),
+            Some(session_id) => self.require_live(session_id)?.url_flows.get(elicitation_id),
             None => self.request_url_flows.get(elicitation_id),
         };
         if flow.is_some_and(|flow| flow.registration_id != registration_id) {
@@ -1573,10 +1098,12 @@ impl SessionRegistry {
         self.settle_url_flow(expected_epoch, scope, elicitation_id, status)
     }
 
+    /// `Completed` and `Ended` mark a waiting flow in place, and it stays until dismissed;
+    /// `Cancelled` removes it, whatever its status (protocol §4.6, memory model §8.3).
     fn settle_url_flow(
         &mut self,
         expected_epoch: &str,
-        scope: Option<(&str, u64)>,
+        scope: Option<&str>,
         elicitation_id: &str,
         status: UrlFlowStatus,
     ) -> Result<UrlFlowResolution, RuntimeStateError> {
@@ -1584,45 +1111,31 @@ impl SessionRegistry {
         if status == UrlFlowStatus::Waiting {
             return Err(RuntimeStateError::OperationMismatch);
         }
-        match scope {
-            Some((session_id, incarnation)) => {
-                let session = self.require_live_mut(session_id, incarnation)?;
-                if session
-                    .resolved_url_flows
-                    .iter()
-                    .any(|resolved| resolved == elicitation_id)
-                {
-                    return Ok(UrlFlowResolution::AlreadyTerminal);
-                }
-                let flow = session
-                    .url_flows
-                    .remove(elicitation_id)
-                    .ok_or(RuntimeStateError::UnknownInteraction)?;
-                if flow.status != UrlFlowStatus::Waiting {
-                    return Ok(UrlFlowResolution::AlreadyTerminal);
-                }
-                remember_resolved_interaction(&mut session.resolved_url_flows, elicitation_id);
-                self.commit_session(session_id);
+        let (flows, resolved) = match scope {
+            Some(session_id) => {
+                let session = self.require_live_mut(session_id)?;
+                (&mut session.url_flows, &mut session.resolved_url_flows)
             }
-            None => {
-                if self
-                    .resolved_request_url_flows
-                    .iter()
-                    .any(|resolved| resolved == elicitation_id)
-                {
-                    return Ok(UrlFlowResolution::AlreadyTerminal);
-                }
-                let flow = self
-                    .request_url_flows
-                    .remove(elicitation_id)
-                    .ok_or(RuntimeStateError::UnknownInteraction)?;
-                if flow.status != UrlFlowStatus::Waiting {
-                    return Ok(UrlFlowResolution::AlreadyTerminal);
-                }
-                remember_resolved_interaction(&mut self.resolved_request_url_flows, elicitation_id);
-                self.commit_connection();
-            }
+            None => (&mut self.request_url_flows, &mut self.resolved_request_url_flows),
+        };
+        if resolved.iter().any(|resolved| resolved == elicitation_id) {
+            return Ok(UrlFlowResolution::AlreadyTerminal);
         }
+        let flow = flows
+            .get_mut(elicitation_id)
+            .ok_or(RuntimeStateError::UnknownInteraction)?;
+        let waiting = flow.status == UrlFlowStatus::Waiting;
+        if status == UrlFlowStatus::Cancelled {
+            flows.remove(elicitation_id);
+            if waiting {
+                remember_resolved_interaction(resolved, elicitation_id);
+            }
+            return Ok(UrlFlowResolution::Applied);
+        }
+        if !waiting {
+            return Ok(UrlFlowResolution::AlreadyTerminal);
+        }
+        flow.status = status;
         Ok(UrlFlowResolution::Applied)
     }
 
@@ -1630,13 +1143,19 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         terminal_id: impl Into<String>,
         terminal: Value,
     ) -> Result<TerminalUpsert, RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let session = self.require_live_mut(session_id, incarnation)?;
-        let terminal_id = terminal_id.into();
+        let terminal_id: String = terminal_id.into();
+        // Whether an entry embeds the terminal decides what its release keeps.
+        let embedded = terminal_released(&terminal)
+            && self
+                .sessions
+                .get(session_id)
+                .and_then(|entry| entry.state.timeline.as_ref())
+                .is_some_and(|timeline| timeline.embeds_terminal(&terminal_id));
+        let session = self.require_live_mut(session_id)?;
         if session
             .released_terminals
             .iter()
@@ -1652,22 +1171,16 @@ impl SessionRegistry {
         };
         if terminal_released(&terminal) {
             session.terminals.remove(&terminal_id);
+            // The handle is gone; the output stays while content embeds it.
+            if embedded {
+                session
+                    .frozen_terminals
+                    .insert(terminal_id.clone(), materialized);
+            }
             remember_resolved_interaction(&mut session.released_terminals, &terminal_id);
         } else {
             session.terminals.insert(terminal_id.clone(), materialized);
         }
-        session.revision = session.revision.wrapping_add(1).max(1);
-        let revision = session.revision;
-        self.commit_delta(
-            Some(revision),
-            RuntimeChange::TerminalUpdated {
-                session_id: session_id.to_string(),
-                incarnation,
-                revision,
-                terminal_id,
-                terminal,
-            },
-        );
         Ok(outcome)
     }
 
@@ -1675,21 +1188,17 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: impl Into<String>,
         kind: SessionOperationKind,
         stage: impl Into<String>,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
         let operation_id = operation_id.into();
-        if self
-            .operation_in_use_except_reserved(&operation_id, Some((session_id, incarnation, kind)))
-        {
+        if self.operation_in_use_except_reserved(&operation_id, Some((session_id, kind))) {
             return Err(RuntimeStateError::OperationCollision);
         }
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         session_live::start_operation(owner, operation_id, kind, stage.into())?;
-        self.commit_session(session_id);
         Ok(())
     }
 
@@ -1697,10 +1206,9 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: impl Into<String>,
     ) -> Result<(), RuntimeStateError> {
-        let stage = match self.require_live(session_id, incarnation)?.lifecycle {
+        let stage = match self.require_live(session_id)?.lifecycle {
             SessionLifecycle::Active => "closing",
             SessionLifecycle::Closed => "deleting",
             _ => return Err(RuntimeStateError::SessionNotActive),
@@ -1708,7 +1216,6 @@ impl SessionRegistry {
         self.start_operation(
             expected_epoch,
             session_id,
-            incarnation,
             operation_id,
             SessionOperationKind::Delete,
             stage,
@@ -1719,16 +1226,14 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: impl Into<String>,
     ) -> Result<(), RuntimeStateError> {
-        if self.require_live(session_id, incarnation)?.lifecycle != SessionLifecycle::Active {
+        if self.require_live(session_id)?.lifecycle != SessionLifecycle::Active {
             return Err(RuntimeStateError::SessionNotActive);
         }
         self.start_operation(
             expected_epoch,
             session_id,
-            incarnation,
             operation_id,
             SessionOperationKind::Delete,
             "deleting_active",
@@ -1739,11 +1244,10 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         let session = owner.live.as_mut().expect("live owner checked");
         let Some(operation) = owner.operation.as_mut() else {
             return Err(RuntimeStateError::OperationMismatch);
@@ -1761,11 +1265,10 @@ impl SessionRegistry {
             if let Some(turn) = owner.active_turn.as_mut() {
                 turn.execution = None;
             }
-            drain_session_liveness(session_id, incarnation, session)
+            drain_session_liveness(session_id, session)
         };
 
         self.effects.extend(effects);
-        self.commit_session(session_id);
         Ok(())
     }
 
@@ -1773,12 +1276,11 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
         {
-            let owner = self.require_live_owner(session_id, incarnation)?;
+            let owner = self.live_owner(session_id)?;
             let session = owner.live.as_ref().expect("live owner checked");
             if session.lifecycle != SessionLifecycle::Deleting
                 || owner.operation.as_ref().is_none_or(|operation| {
@@ -1790,7 +1292,7 @@ impl SessionRegistry {
                 return Err(RuntimeStateError::OperationMismatch);
             }
         }
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         owner
             .operation
             .as_mut()
@@ -1800,13 +1302,13 @@ impl SessionRegistry {
             turn.execution = None;
         }
         let mut session = self
-            .take_live_for_retirement(session_id, incarnation)
+            .take_live_for_retirement(session_id)
             .ok_or(RuntimeStateError::UnknownSession)?;
-        let effects = drain_session_liveness(session_id, incarnation, &mut session);
+        let effects = drain_session_liveness(session_id, &mut session);
 
         self.effects.extend(effects);
+        self.complete_session_delete(session_id);
 
-        self.commit_removal(session_id, incarnation);
         Ok(())
     }
 
@@ -1814,14 +1316,13 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         reason: impl Into<String>,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
         let reason = reason.into();
         let effects = {
-            let owner = self.require_live_owner_mut(session_id, incarnation)?;
+            let owner = self.live_owner_mut(session_id)?;
             let session = owner.live.as_mut().expect("live owner checked");
             let Some(operation) = owner.operation.as_mut() else {
                 return Err(RuntimeStateError::OperationMismatch);
@@ -1832,12 +1333,11 @@ impl SessionRegistry {
             operation.stage = "uncertain".to_string();
             operation.uncertainty_reason = Some(reason.clone());
             session.lifecycle = SessionLifecycle::Uncertain;
-            drain_session_liveness(session_id, incarnation, session)
+            drain_session_liveness(session_id, session)
         };
 
         self.effects.extend(effects);
 
-        self.commit_session(session_id);
         Ok(())
     }
 
@@ -1845,13 +1345,12 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         kind: SessionOperationKind,
-        _result: Value,
+        result: Value,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         if matches!(
             kind,
             SessionOperationKind::Close | SessionOperationKind::Delete
@@ -1861,43 +1360,8 @@ impl SessionRegistry {
             return Err(RuntimeStateError::OperationMismatch);
         }
         owner.operation = None;
+        self.complete_session_operation(session_id, kind, &result);
 
-        self.commit_session(session_id);
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn complete_control_operation(
-        &mut self,
-        expected_epoch: &str,
-        session_id: &str,
-        incarnation: u64,
-        operation_id: &str,
-        kind: SessionOperationKind,
-        control_key: impl Into<String>,
-        control_update: Value,
-        _result: Value,
-    ) -> Result<(), RuntimeStateError> {
-        self.require_epoch(expected_epoch)?;
-        if !matches!(
-            kind,
-            SessionOperationKind::SetMode | SessionOperationKind::SetConfig
-        ) {
-            return Err(RuntimeStateError::OperationMismatch);
-        }
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
-        let session = owner.live.as_mut().expect("live owner checked");
-        if owner.operation.as_ref().is_none_or(|operation| {
-            operation.operation_id != operation_id || operation.kind != kind
-        }) {
-            return Err(RuntimeStateError::OperationMismatch);
-        }
-        session
-            .control_state
-            .insert(control_key.into(), control_update);
-        owner.operation = None;
-
-        self.commit_session(session_id);
         Ok(())
     }
 
@@ -1905,13 +1369,12 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         kind: SessionOperationKind,
-        _error: Value,
+        error: Value,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         let session = owner.live.as_mut().expect("live owner checked");
         let Some(operation) = owner.operation.as_ref() else {
             return Err(RuntimeStateError::OperationMismatch);
@@ -1927,8 +1390,8 @@ impl SessionRegistry {
             SessionOperationKind::Delete => SessionLifecycle::Active,
             _ => session.lifecycle.clone(),
         };
+        self.fail_session_operation(session_id, kind, &error);
 
-        self.commit_session(session_id);
         Ok(())
     }
 
@@ -1936,11 +1399,10 @@ impl SessionRegistry {
         &mut self,
         expected_epoch: &str,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
     ) -> Result<(), RuntimeStateError> {
         self.require_epoch(expected_epoch)?;
-        let owner = self.require_live_owner_mut(session_id, incarnation)?;
+        let owner = self.live_owner_mut(session_id)?;
         let operation = owner
             .operation
             .as_mut()
@@ -1957,9 +1419,8 @@ impl SessionRegistry {
         }
         let live = owner.live.as_mut().expect("live owner checked");
         live.lifecycle = SessionLifecycle::Closed;
-        let effects = drain_session_liveness(session_id, incarnation, live);
+        let effects = drain_session_liveness(session_id, live);
         self.effects.extend(effects);
-        self.commit_removal(session_id, incarnation);
         Ok(())
     }
 
@@ -1967,18 +1428,14 @@ impl SessionRegistry {
     pub(crate) fn finish_session_cleanup(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         kind: SessionAdmission,
         operation_id: &str,
     ) -> Result<(), MirrorError> {
         let owner = self
             .sessions
             .get_mut(session_id)
-            .map(|entry| &mut entry.state)
+            .map(|entry| &mut *entry.state)
             .ok_or(MirrorError::UnknownSession)?;
-        if owner.incarnation != incarnation {
-            return Err(MirrorError::StaleIncarnation);
-        }
         if owner.operation.as_ref().is_none_or(|operation| {
             operation.operation_id != operation_id || operation.kind.admission() != kind
         }) || owner
@@ -2001,107 +1458,58 @@ impl SessionRegistry {
         }
     }
 
-    fn require_live_owner(
-        &self,
-        session_id: &str,
-        incarnation: u64,
-    ) -> Result<&SessionState, RuntimeStateError> {
-        let owner = self
-            .sessions
+    /// A held session that is not in its final cleanup.
+    fn live_owner(&self, session_id: &str) -> Result<&SessionState, RuntimeStateError> {
+        self.sessions
             .get(session_id)
-            .map(|entry| &entry.state)
-            .ok_or(RuntimeStateError::UnknownSession)?;
-        if owner.incarnation != incarnation {
-            return Err(RuntimeStateError::StaleIncarnation);
-        }
-        if owner.live.is_none()
-            || owner
-                .operation
-                .as_ref()
-                .is_some_and(|operation| operation.stage == "cleanup")
-        {
-            return Err(RuntimeStateError::UnknownSession);
-        }
-        Ok(owner)
+            .map(|entry| &*entry.state)
+            .filter(|owner| owner.live.is_some() && !in_cleanup(owner))
+            .ok_or(RuntimeStateError::UnknownSession)
     }
 
-    fn require_live_owner_mut(
-        &mut self,
-        session_id: &str,
-        incarnation: u64,
-    ) -> Result<&mut SessionState, RuntimeStateError> {
-        let owner = self
-            .sessions
+    fn live_owner_mut(&mut self, session_id: &str) -> Result<&mut SessionState, RuntimeStateError> {
+        self.sessions
             .get_mut(session_id)
-            .map(|entry| &mut entry.state)
-            .ok_or(RuntimeStateError::UnknownSession)?;
-        if owner.incarnation != incarnation {
-            return Err(RuntimeStateError::StaleIncarnation);
-        }
-        if owner.live.is_none()
-            || owner
-                .operation
-                .as_ref()
-                .is_some_and(|operation| operation.stage == "cleanup")
-        {
-            return Err(RuntimeStateError::UnknownSession);
-        }
-        Ok(owner)
+            .map(|entry| &mut *entry.state)
+            .filter(|owner| owner.live.is_some() && !in_cleanup(owner))
+            .ok_or(RuntimeStateError::UnknownSession)
     }
 
     fn require_live_mut(
         &mut self,
         session_id: &str,
-        incarnation: u64,
     ) -> Result<&mut SessionLiveState, RuntimeStateError> {
         Ok(self
-            .require_live_owner_mut(session_id, incarnation)?
+            .live_owner_mut(session_id)?
             .live
             .as_mut()
             .expect("live owner checked"))
     }
 
-    fn require_live(
-        &self,
-        session_id: &str,
-        incarnation: u64,
-    ) -> Result<&SessionLiveState, RuntimeStateError> {
+    fn require_live(&self, session_id: &str) -> Result<&SessionLiveState, RuntimeStateError> {
         Ok(self
-            .require_live_owner(session_id, incarnation)?
+            .live_owner(session_id)?
             .live
             .as_ref()
             .expect("live owner checked"))
     }
 
-    fn install_live(&mut self, session_id: &str, incarnation: u64, live: SessionLiveState) {
-        if let Some(previous) = self
-            .sessions
-            .get(session_id)
-            .map(|entry| entry.state.incarnation)
-            && previous != incarnation
-        {
-            self.clear_history_for_replacement(session_id, previous);
-            self.retire_entry(session_id, previous, "session incarnation was replaced");
-        }
+    /// A newly installed session replaces any idle entry of the same ID: its
+    /// log, candidate and resources do not carry into the new attachment.
+    fn install_live(&mut self, session_id: &str, live: SessionLiveState) {
+        self.clear_history_for_replacement(session_id);
+        self.retire_entry(session_id);
         self.sessions
             .entry(session_id.to_string())
-            .or_insert_with(|| SessionEntry::new(SessionState::cold(session_id, incarnation)))
+            .or_insert_with(|| SessionEntry::new(SessionState::cold(session_id)))
             .state
             .live = Some(live);
     }
 
-    fn take_live_for_retirement(
-        &mut self,
-        session_id: &str,
-        incarnation: u64,
-    ) -> Option<SessionLiveState> {
-        let entry = self.sessions.get_mut(session_id)?;
-        if entry.state.incarnation != incarnation {
-            return None;
-        }
+    fn take_live_for_retirement(&mut self, session_id: &str) -> Option<SessionLiveState> {
         // Resources may still own materialization waiters or cleanup handles.
-        // Only explicit final removal or incarnation replacement may retire them.
-        entry.state.live.take()
+        // Only explicit final removal or a new installation may retire them.
+        self.sessions.get_mut(session_id)?.state.live.take()
     }
 
     pub(crate) fn operation_in_use(&self, operation_id: &str) -> bool {
@@ -2111,7 +1519,7 @@ impl SessionRegistry {
     fn operation_in_use_except_reserved(
         &self,
         operation_id: &str,
-        reservation: Option<(&str, u64, SessionOperationKind)>,
+        reservation: Option<(&str, SessionOperationKind)>,
     ) -> bool {
         self.sessions.values().any(|entry| {
             let owner = &entry.state;
@@ -2120,158 +1528,27 @@ impl SessionRegistry {
                 .is_some_and(|execution| execution.rpc_operation_id == operation_id)
                 || owner.operation.as_ref().is_some_and(|operation| {
                     operation.operation_id == operation_id
-                        && !reservation.is_some_and(|(session_id, incarnation, kind)| {
+                        && !reservation.is_some_and(|(session_id, kind)| {
                             owner.session_id == session_id
-                                && owner.incarnation == incarnation
                                 && operation.kind == kind
                                 && operation.stage == "reserved"
                         })
                 })
-                || owner.live.as_ref().is_some_and(|live| {
-                    live.permissions
-                        .values()
-                        .chain(live.elicitations.values())
-                        .any(|interaction| {
-                            interaction.responding_operation_id.as_deref() == Some(operation_id)
-                        })
-                })
-        }) || self
-            .request_elicitations
-            .values()
-            .any(|interaction| interaction.responding_operation_id.as_deref() == Some(operation_id))
+        })
     }
 
-    fn url_flow_in_use(&self, elicitation_id: &str) -> bool {
-        self.request_url_flows.contains_key(elicitation_id)
+    pub(crate) fn url_flow_in_use(&self, elicitation_id: &str) -> bool {
+        let waiting = |flows: &BTreeMap<String, UrlFlow>| {
+            flows
+                .get(elicitation_id)
+                .is_some_and(|flow| flow.status == UrlFlowStatus::Waiting)
+        };
+        waiting(&self.request_url_flows)
             || self
                 .sessions
                 .values()
                 .filter_map(|entry| entry.state.live.as_ref())
-                .any(|session| session.url_flows.contains_key(elicitation_id))
-    }
-
-    fn drop_turn_delivery_payload(
-        &mut self,
-        session_id: &str,
-        incarnation: u64,
-        operation_id: &str,
-    ) {
-        self.journal
-            .retire_turn_payload(session_id, incarnation, operation_id);
-    }
-
-    fn commit_session(&mut self, session_id: &str) {
-        let Some(entry) = self.sessions.get_mut(session_id) else {
-            return;
-        };
-        let Some(live) = entry.state.live.as_mut() else {
-            return;
-        };
-        live.revision = live.revision.wrapping_add(1).max(1);
-        live.history_revision
-            .clone_from(&entry.state.history_revision);
-        live.phase = entry.state.phase;
-        live.sync_error.clone_from(&entry.state.sync_error);
-        let revision = live.revision;
-        let session = self
-            .session(session_id)
-            .expect("published session remains live");
-        self.commit_delta(
-            Some(revision),
-            RuntimeChange::SessionUpsert {
-                session: Box::new(session),
-            },
-        );
-    }
-
-    fn commit_connection(&mut self) {
-        self.connection_revision = self.connection_revision.wrapping_add(1).max(1);
-        self.commit_delta(
-            Some(self.connection_revision),
-            RuntimeChange::ConnectionUpsert {
-                request_elicitations: self.request_elicitations.clone(),
-                request_url_flows: self.request_url_flows.clone(),
-            },
-        );
-    }
-
-    fn commit_control_update(
-        &mut self,
-        session_id: &str,
-        incarnation: u64,
-        key: String,
-        update: Value,
-    ) {
-        let Some(entry) = self.sessions.get_mut(session_id) else {
-            return;
-        };
-        let Some(live) = entry.state.live.as_mut() else {
-            return;
-        };
-        live.revision = live.revision.wrapping_add(1).max(1);
-        live.history_revision
-            .clone_from(&entry.state.history_revision);
-        live.phase = entry.state.phase;
-        live.sync_error.clone_from(&entry.state.sync_error);
-        let revision = live.revision;
-        let history_revision = live.history_revision.clone();
-        let phase = live.phase;
-        let sync_error = live.sync_error.clone();
-        self.commit_delta(
-            Some(revision),
-            RuntimeChange::SessionControlUpdated {
-                session_id: session_id.to_string(),
-                incarnation,
-                revision,
-                key,
-                update,
-                history_revision,
-                phase,
-                sync_error,
-            },
-        );
-    }
-
-    fn commit_turn_update(
-        &mut self,
-        session_id: &str,
-        incarnation: u64,
-        operation_id: String,
-        update: Value,
-    ) {
-        let Some(session) = self
-            .sessions
-            .get_mut(session_id)
-            .and_then(|entry| entry.state.live.as_mut())
-        else {
-            return;
-        };
-        session.revision = session.revision.wrapping_add(1).max(1);
-        let revision = session.revision;
-        self.commit_delta(
-            Some(revision),
-            RuntimeChange::TurnUpdateAppended {
-                session_id: session_id.to_string(),
-                incarnation,
-                revision,
-                operation_id,
-                update,
-            },
-        );
-    }
-
-    fn commit_removal(&mut self, session_id: &str, incarnation: u64) {
-        self.commit_delta(
-            None,
-            RuntimeChange::SessionRemoved {
-                session_id: session_id.to_string(),
-                incarnation,
-            },
-        );
-    }
-
-    fn commit_delta(&mut self, scope_revision: Option<u64>, change: RuntimeChange) {
-        self.journal.commit(&self.epoch, scope_revision, change);
+                .any(|session| waiting(&session.url_flows))
     }
 }
 
@@ -2279,16 +1556,10 @@ impl SessionRegistry {
 // registry or publication journal nor perform I/O, and can move with its owner.
 mod session_live {
     use super::{
-        InteractionResolution, InteractionResponseStart, InteractionUpsert, PendingInteraction,
-        RuntimeStateError, SessionLifecycle, SessionLiveState, SessionOperationKind,
-        SessionOperationState, SessionState, TurnTerminal, remember_resolved_interaction,
-        remember_resolved_permission,
+        InteractionResolution, InteractionUpsert, PendingInteraction, RuntimeStateError,
+        SessionLifecycle, SessionLiveState, SessionOperationKind, SessionOperationState,
+        SessionState, TurnTerminal, remember_resolved_permission,
     };
-
-    pub(super) struct TurnRetirement {
-        pub(super) permissions: Vec<String>,
-        pub(super) elicitations: Vec<String>,
-    }
 
     pub(super) fn start_operation(
         owner: &mut SessionState,
@@ -2364,7 +1635,7 @@ mod session_live {
         owner: &mut SessionState,
         operation_id: &str,
         terminal: TurnTerminal,
-    ) -> Result<TurnRetirement, RuntimeStateError> {
+    ) -> Result<(), RuntimeStateError> {
         let session = owner
             .live
             .as_mut()
@@ -2385,30 +1656,9 @@ mod session_live {
         if let Some(lifecycle) = lifecycle {
             session.lifecycle = lifecycle;
         }
-        let resolved_permissions = session
-            .permissions
-            .iter()
-            .filter(|(_, interaction)| interaction.operation_id.as_deref() == Some(operation_id))
-            .map(|(interaction_id, _)| interaction_id.clone())
-            .collect::<Vec<_>>();
-        for interaction_id in &resolved_permissions {
-            session.permissions.remove(interaction_id);
-            remember_resolved_permission(session, interaction_id);
-        }
-        let resolved_elicitations = session
-            .elicitations
-            .iter()
-            .filter(|(_, interaction)| interaction.operation_id.as_deref() == Some(operation_id))
-            .map(|(interaction_id, _)| interaction_id.clone())
-            .collect::<Vec<_>>();
-        for interaction_id in &resolved_elicitations {
-            session.elicitations.remove(interaction_id);
-            remember_resolved_interaction(&mut session.resolved_elicitations, interaction_id);
-        }
-        Ok(TurnRetirement {
-            permissions: resolved_permissions,
-            elicitations: resolved_elicitations,
-        })
+        // The turn's end ends no interaction (memory model §8.2): a session-scoped one is
+        // answered, cancelled by the Agent or the user, or goes with the session.
+        Ok(())
     }
 
     pub(super) fn upsert_permission(
@@ -2437,7 +1687,6 @@ mod session_live {
                 interaction_id,
                 request,
                 operation_id: active_operation,
-                responding_operation_id: None,
             },
         );
         Ok(InteractionUpsert::Inserted)
@@ -2459,59 +1708,6 @@ mod session_live {
             .remove(interaction_id)
             .ok_or(RuntimeStateError::UnknownInteraction)?;
         remember_resolved_permission(session, interaction_id);
-        Ok(InteractionResolution::Applied)
-    }
-
-    pub(super) fn begin_permission_response(
-        session: &mut SessionLiveState,
-        interaction_id: &str,
-        operation_id: String,
-        operation_in_use: bool,
-    ) -> Result<InteractionResponseStart, RuntimeStateError> {
-        let pending = session
-            .permissions
-            .get(interaction_id)
-            .ok_or(RuntimeStateError::UnknownInteraction)?;
-        match pending.responding_operation_id.as_deref() {
-            Some(existing) if existing == operation_id => {
-                return Ok(InteractionResponseStart::Duplicate);
-            }
-            Some(_) => return Err(RuntimeStateError::InteractionCollision),
-            None => {}
-        }
-        if operation_in_use {
-            return Err(RuntimeStateError::OperationCollision);
-        }
-        let pending = session
-            .permissions
-            .get_mut(interaction_id)
-            .expect("permission was checked before mutation");
-        pending.responding_operation_id = Some(operation_id);
-        Ok(InteractionResponseStart::Applied)
-    }
-
-    pub(super) fn complete_permission_response(
-        session: &mut SessionLiveState,
-        interaction_id: &str,
-        operation_id: &str,
-    ) -> Result<InteractionResolution, RuntimeStateError> {
-        if session
-            .resolved_permissions
-            .iter()
-            .any(|resolved| resolved == interaction_id)
-        {
-            return Ok(InteractionResolution::AlreadyResolved);
-        }
-        let pending = session
-            .permissions
-            .get(interaction_id)
-            .ok_or(RuntimeStateError::UnknownInteraction)?;
-        if pending.responding_operation_id.as_deref() != Some(operation_id) {
-            return Err(RuntimeStateError::OperationMismatch);
-        }
-        session.permissions.remove(interaction_id);
-        remember_resolved_permission(session, interaction_id);
-
         Ok(InteractionResolution::Applied)
     }
 }
@@ -2569,19 +1765,14 @@ pub(crate) fn fold_terminal_snapshot(previous: Option<&Value>, incoming: &Value)
     snapshot
 }
 
-fn extract_control_state(entries: Vec<Value>) -> BTreeMap<String, Value> {
-    let mut controls = BTreeMap::new();
-    for entry in entries {
-        if let Some(update) = retain_control_update(entry) {
-            let kind = update["sessionUpdate"]
-                .as_str()
-                .expect("retained control update has a kind")
-                .to_string();
-            let update = fold_control_update(controls.get(&kind), update);
-            controls.insert(kind, update);
-        }
-    }
-    controls
+/// The controls at a setup response: the early control updates, then the
+/// fields the response provides (protocol §4.5).
+fn settle_controls(early: Vec<Value>, response: &Value) -> SessionControls {
+    let early = early
+        .into_iter()
+        .filter_map(retain_control_update)
+        .collect::<Vec<_>>();
+    SessionControls::settle(&early, response)
 }
 
 pub(crate) fn fold_control_update(previous: Option<&Value>, update: Value) -> Value {
@@ -2592,6 +1783,8 @@ pub(crate) fn fold_control_update(previous: Option<&Value>, update: Value) -> Va
     let Some(mut merged) = previous.and_then(Value::as_object).cloned() else {
         return update;
     };
+    // The metadata of a notification belongs to the update that carried it (D12).
+    merged.remove(crate::protocol::controls::NOTIFICATION_META);
     if let Some(fields) = update.as_object() {
         for (key, value) in fields {
             // Session info uses absent/clear/set patches. Usage's optional cost
@@ -2605,24 +1798,13 @@ pub(crate) fn fold_control_update(previous: Option<&Value>, update: Value) -> Va
     Value::Object(merged)
 }
 
-fn retain_session_metadata(session_id: &str, response: Value) -> Value {
-    let mut retained = Map::new();
-    retained.insert(
-        "sessionId".to_string(),
-        Value::String(session_id.to_string()),
-    );
-    for key in ["modes", "configOptions"] {
-        if let Some(value) = response.get(key).filter(|value| !value.is_null()) {
-            retained.insert(key.to_string(), value.clone());
-        }
-    }
-    Value::Object(retained)
-}
-
 fn retain_control_update(entry: Value) -> Option<Value> {
     let update = entry.get("update").unwrap_or(&entry);
     let kind = update.get("sessionUpdate").and_then(Value::as_str)?;
-    (!is_conversation_update_kind(kind)).then(|| update.clone())
+    // A notification keeps its own `_meta` beside the update it carries (D12).
+    let notification = entry.get("update").and_then(|_| entry.get("_meta"));
+    (!is_conversation_update_kind(kind))
+        .then(|| crate::protocol::controls::with_notification_meta(update, notification))
 }
 
 fn is_conversation_update_kind(kind: &str) -> bool {
@@ -2652,21 +1834,23 @@ fn remember_resolved_permission(session: &mut SessionLiveState, interaction_id: 
     remember_resolved_interaction(&mut session.resolved_permissions, interaction_id);
 }
 
+fn in_cleanup(owner: &SessionState) -> bool {
+    owner
+        .operation
+        .as_ref()
+        .is_some_and(|operation| operation.stage == "cleanup")
+}
+
 fn remember_resolved_interaction(resolved: &mut VecDeque<String>, interaction_id: &str) {
     resolved.push_back(interaction_id.to_string());
 }
 
-fn drain_session_liveness(
-    session_id: &str,
-    incarnation: u64,
-    session: &mut SessionLiveState,
-) -> Vec<RuntimeEffect> {
+fn drain_session_liveness(session_id: &str, session: &mut SessionLiveState) -> Vec<RuntimeEffect> {
     let permissions = std::mem::take(&mut session.permissions);
     let mut effects = permissions
         .into_keys()
         .map(|interaction_id| RuntimeEffect::CancelPermissionResponder {
             session_id: session_id.to_string(),
-            incarnation: incarnation,
             interaction_id,
         })
         .collect::<Vec<_>>();
@@ -2674,7 +1858,6 @@ fn drain_session_liveness(
     effects.extend(elicitations.into_keys().map(|interaction_id| {
         RuntimeEffect::CancelElicitationResponder {
             session_id: Some(session_id.to_string()),
-            incarnation: Some(incarnation),
             interaction_id,
         }
     }));
@@ -2684,7 +1867,6 @@ fn drain_session_liveness(
             .filter(|(_, flow)| flow.status == UrlFlowStatus::Waiting)
             .map(|(elicitation_id, flow)| RuntimeEffect::AbortUrlFlow {
                 session_id: Some(session_id.to_string()),
-                incarnation: Some(incarnation),
                 elicitation_id,
                 registration_id: flow.registration_id,
             }),
@@ -2699,24 +1881,6 @@ fn drain_session_liveness(
             }),
     );
     effects
-}
-
-fn serialized_len(value: &impl Serialize) -> usize {
-    let mut counter = SerializedByteCounter(0);
-    serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |_| counter.0)
-}
-
-struct SerializedByteCounter(usize);
-
-impl Write for SerializedByteCounter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len());
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 pub(crate) fn fold_active_turn_update(
@@ -2923,10 +2087,28 @@ fn replace_tool_fields(target: &mut Value, patch: &Value) -> Result<(), RuntimeS
     Ok(())
 }
 
+/// A test's read of all live state: every session's and the connection's.
+#[cfg(test)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LiveSnapshot {
+    pub sessions: BTreeMap<String, SessionRuntime>,
+    pub request_elicitations: BTreeMap<String, PendingInteraction>,
+    pub request_url_flows: BTreeMap<String, UrlFlow>,
+}
+
 #[cfg(test)]
 impl SessionRegistry {
-    pub(crate) fn seq(&self) -> u64 {
-        self.journal.through_seq()
+    pub(crate) fn live_snapshot(&self) -> LiveSnapshot {
+        LiveSnapshot {
+            sessions: self
+                .sessions
+                .keys()
+                .filter_map(|id| self.session(id).map(|session| (id.clone(), session)))
+                .collect(),
+            request_elicitations: self.request_elicitations.clone(),
+            request_url_flows: self.request_url_flows.clone(),
+        }
     }
 
     pub(crate) fn open_new(
@@ -2935,17 +2117,12 @@ impl SessionRegistry {
         session_id: impl Into<String>,
         cwd: impl Into<PathBuf>,
         session: Value,
-    ) -> Result<u64, RuntimeStateError> {
+    ) -> Result<(), RuntimeStateError> {
         let session_id = session_id.into();
-        let incarnation = self.open_session(
-            expected_epoch,
-            session_id.clone(),
-            cwd.into(),
-            session,
-            BTreeMap::new(),
-        )?;
-        self.register_new(session_id, incarnation);
-        Ok(incarnation)
+        let controls = SessionControls::settle([], &session);
+        self.open_session(expected_epoch, session_id.clone(), cwd.into(), controls)?;
+        self.register_new(session_id);
+        Ok(())
     }
 }
 
@@ -2958,7 +2135,7 @@ mod tests {
         RuntimeState::new("epoch")
     }
 
-    fn open(state: &mut RuntimeState, session_id: &str) -> u64 {
+    fn open(state: &mut RuntimeState, session_id: &str) {
         state
             .open_new(
                 "epoch",
@@ -2972,98 +2149,220 @@ mod tests {
     fn start_prompt_operation(
         state: &mut RuntimeState,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         prompt: Vec<Value>,
     ) -> String {
         let operation_id = operation_id.to_string();
         state
-            .start_prompt(
-                "epoch",
-                session_id,
-                incarnation,
-                operation_id.clone(),
-                prompt,
-            )
+            .start_prompt("epoch", session_id, operation_id.clone(), prompt)
             .unwrap();
         operation_id
+    }
+
+    /// A tool entry that embeds `terminal` in its content, as the Agent sends it.
+    fn embed_terminal(state: &mut RuntimeState, terminal: &str) {
+        state
+            .append_session_update(
+                "session",
+                json!({
+                    "sessionUpdate": "tool_call", "toolCallId": "run", "title": "Run",
+                    "content": [{ "type": "terminal", "terminalId": terminal }],
+                }),
+            )
+            .unwrap();
+    }
+
+    fn snapshot(output: &str, released: bool) -> Value {
+        json!({ "output": output, "released": released })
+    }
+
+    #[test]
+    fn a_released_terminal_a_tool_embeds_keeps_its_frozen_output() {
+        let mut state = state();
+        open(&mut state, "session");
+        embed_terminal(&mut state, "terminal");
+        state
+            .upsert_terminal("epoch", "session", "terminal", snapshot("kept output", false))
+            .unwrap();
+        state
+            .upsert_terminal("epoch", "session", "terminal", snapshot("kept output", true))
+            .unwrap();
+
+        let live = state.live("session").unwrap();
+        assert!(live.terminals.is_empty(), "the handle is gone");
+        assert_eq!(live.frozen_terminals["terminal"]["output"], "kept output");
+        // A late snapshot of the released terminal changes nothing.
+        assert_eq!(
+            state
+                .upsert_terminal("epoch", "session", "terminal", snapshot("late", false))
+                .unwrap(),
+            TerminalUpsert::Stale
+        );
+        assert_eq!(
+            state.live("session").unwrap().frozen_terminals["terminal"]["output"],
+            "kept output"
+        );
+    }
+
+    #[test]
+    fn a_released_terminal_nothing_embeds_is_dropped() {
+        let mut state = state();
+        open(&mut state, "session");
+        state
+            .upsert_terminal("epoch", "session", "terminal", snapshot("gone", true))
+            .unwrap();
+        let live = state.live("session").unwrap();
+        assert!(live.terminals.is_empty() && live.frozen_terminals.is_empty());
+    }
+
+    #[test]
+    fn frozen_output_does_not_keep_the_session_busy() {
+        let mut state = state();
+        open(&mut state, "session");
+        embed_terminal(&mut state, "terminal");
+        state
+            .upsert_terminal("epoch", "session", "terminal", snapshot("kept", true))
+            .unwrap();
+        state
+            .start_reload("epoch", "session", "reload", SessionOperationKind::Load)
+            .expect("only a terminal with a handle makes the session busy");
+    }
+
+    #[test]
+    fn the_connection_ending_freezes_the_embedded_terminals_of_held_sessions() {
+        let mut state = state();
+        open(&mut state, "session");
+        embed_terminal(&mut state, "embedded");
+        for id in ["embedded", "loose"] {
+            state
+                .upsert_terminal("epoch", "session", id, snapshot(id, false))
+                .unwrap();
+        }
+        state.end_connection(crate::protocol::documents::ProtocolError::new(
+            crate::protocol::documents::ErrorCode::Unavailable,
+            "the connection ended",
+        ));
+        let live = state.live("session").unwrap();
+        assert!(live.terminals.is_empty(), "every handle is gone");
+        assert_eq!(live.frozen_terminals.len(), 1);
+        assert_eq!(live.frozen_terminals["embedded"]["output"], "embedded");
+    }
+
+    #[test]
+    fn a_load_frees_frozen_output_its_timeline_no_longer_embeds() {
+        let mut state = state();
+        open(&mut state, "session");
+        embed_terminal(&mut state, "terminal");
+        state
+            .upsert_terminal("epoch", "session", "terminal", snapshot("kept", true))
+            .unwrap();
+        let still = [json!({
+            "sessionUpdate": "tool_call", "toolCallId": "run", "title": "Run",
+            "content": [{ "type": "terminal", "terminalId": "terminal" }],
+        })];
+        state.replace_session_timeline(
+            "session",
+            crate::protocol::timeline::Timeline::from_replay(
+                still.iter().map(|update| (update, None)),
+            ),
+        );
+        assert!(state.live("session").unwrap().frozen_terminals.contains_key("terminal"));
+        state.replace_session_timeline("session", crate::protocol::timeline::Timeline::default());
+        assert!(state.live("session").unwrap().frozen_terminals.is_empty());
+    }
+
+    #[test]
+    fn a_session_waiting_for_the_next_connection_keeps_its_timeline() {
+        let mut state = state();
+        open(&mut state, "session");
+        let replay = [json!({
+            "sessionUpdate": "agent_message_chunk", "messageId": "m",
+            "content": { "type": "text", "text": "kept" }
+        })];
+        state.replace_session_timeline(
+            "session",
+            crate::protocol::timeline::Timeline::from_replay(
+                replay.iter().map(|update| (update, None)),
+            ),
+        );
+        let held = state.state("session").unwrap().timeline.clone().unwrap();
+        let history = state.state("session").unwrap().history;
+        assert_eq!(history, Some(crate::protocol::timeline::History::Complete));
+        let epoch = state.state("session").unwrap().timeline_epoch.clone();
+        assert!(epoch.is_some());
+
+        let waiting = state
+            .wait_for_next_connection("session")
+            .expect("a held session waits");
+        let mut next = RuntimeState::new("epoch-2");
+        next.seed_waiting(waiting).unwrap();
+
+        let restored = next.state("session").unwrap().timeline.clone().unwrap();
+        assert_eq!(next.state("session").unwrap().history, history);
+        assert_eq!(
+            next.state("session").unwrap().timeline_epoch,
+            epoch,
+            "the same timeline is the same epoch across a connection"
+        );
+        assert!(Arc::ptr_eq(&held, &restored));
+        assert_eq!(restored.entries().len(), 1);
     }
 
     #[test]
     fn close_cleanup_rejects_late_live_resources_without_publication_or_resurrection() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
             .start_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "close",
                 SessionOperationKind::Close,
                 "closing",
             )
             .unwrap();
-        state
-            .close_session("epoch", "session", incarnation, "close")
-            .unwrap();
+        state.close_session("epoch", "session", "close").unwrap();
         let before = state.state("session").unwrap().clone();
-        let published = state.snapshot();
+        let published = state.live_snapshot();
         assert_eq!(
-            state.upsert_permission("epoch", "session", incarnation, "late", json!({})),
+            state.upsert_permission("epoch", "session", "late", json!({})),
             Err(RuntimeStateError::UnknownSession)
         );
         assert_eq!(
-            state.upsert_elicitation("epoch", Some(("session", incarnation)), "late", json!({})),
+            state.upsert_elicitation("epoch", Some("session"), "late", json!({})),
             Err(RuntimeStateError::UnknownSession)
         );
         assert_eq!(
-            state.upsert_terminal(
-                "epoch",
-                "session",
-                incarnation,
-                "late",
-                json!({ "output": "late" })
-            ),
+            state.upsert_terminal("epoch", "session", "late", json!({ "output": "late" })),
             Err(RuntimeStateError::UnknownSession)
         );
         assert_eq!(state.state("session").unwrap(), &before);
-        assert_eq!(state.snapshot(), published);
+        assert_eq!(state.live_snapshot(), published);
         assert!(state.take_effects().is_empty());
     }
 
     #[test]
     fn direct_operation_entry_cannot_bypass_canonical_history_admission() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
-        let revision = state
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
+        open(&mut state, "session");
+        let operation_id = state
+            .admit_session_turn("epoch", "session", "prompt", vec![])
             .unwrap();
-        let TurnAdmission::Accepted { operation_id } = state
-            .admit_session_turn("epoch", "session", incarnation, &revision, "prompt", vec![])
-            .unwrap()
-        else {
-            panic!("accepted");
-        };
         state
-            .complete_prompt("epoch", "session", incarnation, "prompt", json!({}))
+            .complete_prompt("epoch", "session", "prompt", json!({}))
             .unwrap();
         state
             .complete_turn(
                 "session",
-                incarnation,
                 &operation_id,
                 json!({ "stopReason": "end_turn" }),
             )
             .unwrap();
-        let before = state.snapshot();
+        let before = state.live_snapshot();
         assert_eq!(
             state.start_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "control",
                 SessionOperationKind::SetMode,
                 "request"
@@ -3071,59 +2370,42 @@ mod tests {
             Err(RuntimeStateError::BusySession)
         );
         assert_eq!(
-            state.start_reload(
-                "epoch",
-                "session",
-                incarnation,
-                "load",
-                SessionOperationKind::Load
-            ),
+            state.start_reload("epoch", "session", "load", SessionOperationKind::Load),
             Err(RuntimeStateError::BusySession)
         );
-        assert_eq!(state.snapshot(), before);
+        assert_eq!(state.live_snapshot(), before);
         state
-            .block_turn("session", incarnation, &operation_id, "history unavailable")
+            .block_turn("session", &operation_id, "history unavailable")
             .unwrap();
-        let before = state.snapshot();
+        let before = state.live_snapshot();
         assert_eq!(
             state.start_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "fork",
                 SessionOperationKind::Fork,
                 "request"
             ),
             Err(RuntimeStateError::BusySession)
         );
-        assert_eq!(state.snapshot(), before);
+        assert_eq!(state.live_snapshot(), before);
     }
 
     #[test]
     fn history_terminal_requires_live_retirement_and_dto_mutation_cannot_change_owner() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
-        state.register_new("session", incarnation);
-        let revision = state
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
+        open(&mut state, "session");
+        state.register_new("session");
+        let operation_id = state
+            .admit_session_turn("epoch", "session", "intent", vec![])
             .unwrap();
-        let TurnAdmission::Accepted { operation_id } = state
-            .admit_session_turn("epoch", "session", incarnation, &revision, "intent", vec![])
-            .unwrap()
-        else {
-            panic!("accepted");
-        };
         state
-            .upsert_permission("epoch", "session", incarnation, "permission", json!({}))
+            .upsert_permission("epoch", "session", "permission", json!({}))
             .unwrap();
         let before = state.state("session").unwrap().clone();
         assert_eq!(
             state.complete_turn(
                 "session",
-                incarnation,
                 &operation_id,
                 json!({ "stopReason": "end_turn" })
             ),
@@ -3135,20 +2417,14 @@ mod tests {
         disposable.permissions.clear();
         assert_eq!(state.state("session").unwrap(), &before);
         state
-            .complete_prompt("epoch", "session", incarnation, "intent", json!({}))
+            .complete_prompt("epoch", "session", "intent", json!({}))
             .unwrap();
-        assert_eq!(
-            state.take_effects(),
-            vec![RuntimeEffect::CancelPermissionResponder {
-                session_id: "session".to_string(),
-                incarnation: incarnation,
-                interaction_id: "permission".to_string()
-            }]
-        );
+        // The turn's end ends no interaction: the permission is still pending, with no effect.
+        assert!(state.take_effects().is_empty());
+        assert!(state.session("session").unwrap().permissions.contains_key("permission"));
         state
             .complete_turn(
                 "session",
-                incarnation,
                 &operation_id,
                 json!({ "stopReason": "end_turn" }),
             )
@@ -3162,54 +2438,25 @@ mod tests {
     }
 
     #[test]
-    fn unified_turn_admission_is_atomic_and_duplicate_publication_is_neutral() {
+    fn unified_turn_admission_is_atomic_and_a_second_prompt_is_refused() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
-        state.register_new("session", incarnation);
-        let revision = state
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-        state
-            .require_live_mut("session", incarnation)
-            .unwrap()
-            .lifecycle = SessionLifecycle::Closed;
+        open(&mut state, "session");
+        state.register_new("session");
+        state.require_live_mut("session").unwrap().lifecycle = SessionLifecycle::Closed;
         let before = state.state("session").unwrap().clone();
-        let seq = state.seq();
+        let seq = state.live_snapshot();
         let next_operation = state.next_operation;
         assert_eq!(
-            state.admit_session_turn(
-                "epoch",
-                "session",
-                incarnation,
-                &revision,
-                "intent",
-                vec![json!("hello")]
-            ),
+            state.admit_session_turn("epoch", "session", "intent", vec![json!("hello")]),
             Err(SessionTurnError::Live(RuntimeStateError::SessionNotActive))
         );
         assert_eq!(state.state("session").unwrap(), &before);
-        assert_eq!(state.seq(), seq);
+        assert_eq!(state.live_snapshot(), seq);
         assert_eq!(state.next_operation, next_operation);
+        state.require_live_mut("session").unwrap().lifecycle = SessionLifecycle::Active;
         state
-            .require_live_mut("session", incarnation)
-            .unwrap()
-            .lifecycle = SessionLifecycle::Active;
-        let accepted = state
-            .admit_session_turn(
-                "epoch",
-                "session",
-                incarnation,
-                &revision,
-                "intent",
-                vec![json!("hello")],
-            )
+            .admit_session_turn("epoch", "session", "intent", vec![json!("hello")])
             .unwrap();
-        let TurnAdmission::Accepted { operation_id } = accepted else {
-            panic!("first intent is accepted");
-        };
         assert_eq!(
             state
                 .state("session")
@@ -3219,31 +2466,24 @@ mod tests {
                 .rpc_operation_id,
             "intent"
         );
-        let before = state.snapshot();
+        let before = state.live_snapshot();
         assert_eq!(
-            state.admit_session_turn(
-                "epoch",
-                "session",
-                incarnation,
-                &revision,
-                "intent",
-                vec![json!("hello")]
-            ),
-            Ok(TurnAdmission::Duplicate { operation_id })
+            state.admit_session_turn("epoch", "session", "intent", vec![json!("hello")]),
+            Err(SessionTurnError::History(MirrorError::WrongPhase))
         );
-        assert_eq!(state.snapshot(), before);
+        assert_eq!(state.live_snapshot(), before);
     }
 
     #[test]
     fn a_reserved_operation_exempts_only_itself_from_global_identity_checks() {
         for kind in [SessionOperationKind::SetMode, SessionOperationKind::Load] {
             let mut state = state();
-            let first = open(&mut state, "first");
-            let second = open(&mut state, "second");
+            open(&mut state, "first");
+            open(&mut state, "second");
             state
-                .start_prompt("epoch", "first", first, "shared-id", vec![])
+                .start_prompt("epoch", "first", "shared-id", vec![])
                 .unwrap();
-            state.register_new("second", second);
+            state.register_new("second");
             state
                 .sessions
                 .get_mut("second")
@@ -3251,14 +2491,14 @@ mod tests {
                 .state
                 .begin_exclusive(kind, "shared-id")
                 .unwrap();
-            let before = state.snapshot();
+            let before = state.live_snapshot();
             let result = if kind == SessionOperationKind::Load {
-                state.start_reload("epoch", "second", second, "shared-id", kind)
+                state.start_reload("epoch", "second", "shared-id", kind)
             } else {
-                state.start_operation("epoch", "second", second, "shared-id", kind, "request")
+                state.start_operation("epoch", "second", "shared-id", kind, "request")
             };
             assert_eq!(result, Err(RuntimeStateError::OperationCollision));
-            assert_eq!(state.snapshot(), before);
+            assert_eq!(state.live_snapshot(), before);
             assert_eq!(
                 state
                     .state("second")
@@ -3273,49 +2513,17 @@ mod tests {
     }
 
     #[test]
-    fn a_reserved_operation_still_checks_request_response_identities() {
-        let mut state = state();
-        let incarnation = open(&mut state, "session");
-        state.register_new("session", incarnation);
-        state
-            .upsert_elicitation("epoch", None, "elicitation", json!({}))
-            .unwrap();
-        state
-            .begin_elicitation_response("epoch", None, "elicitation", "response-id")
-            .unwrap();
-        state
-            .sessions
-            .get_mut("session")
-            .unwrap()
-            .state
-            .begin_exclusive(SessionOperationKind::SetMode, "response-id")
-            .unwrap();
-        assert_eq!(
-            state.start_operation(
-                "epoch",
-                "session",
-                incarnation,
-                "response-id",
-                SessionOperationKind::SetMode,
-                "request"
-            ),
-            Err(RuntimeStateError::OperationCollision)
-        );
-    }
-
-    #[test]
     fn close_confirmation_keeps_the_unique_owner_until_exact_cleanup_finishes() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
-        state.register_new("session", incarnation);
+        open(&mut state, "session");
+        state.register_new("session");
         state
-            .begin_exclusive("session", incarnation, SessionOperationKind::Close, "close")
+            .begin_exclusive("session", SessionOperationKind::Close, "close")
             .unwrap();
         state
             .start_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "close",
                 SessionOperationKind::Close,
                 "closing",
@@ -3331,9 +2539,7 @@ mod tests {
                 .stage,
             "closing"
         );
-        state
-            .close_session("epoch", "session", incarnation, "close")
-            .unwrap();
+        state.close_session("epoch", "session", "close").unwrap();
         assert_eq!(
             state.live("session").unwrap().lifecycle,
             SessionLifecycle::Closed
@@ -3349,7 +2555,7 @@ mod tests {
             "cleanup"
         );
         assert!(state.session("session").is_none());
-        assert!(!state.snapshot().sessions.contains_key("session"));
+        assert!(!state.live_snapshot().sessions.contains_key("session"));
         assert_eq!(
             state.open_new("epoch", "session", "/new", json!({})),
             Err(RuntimeStateError::BusySession)
@@ -3365,57 +2571,34 @@ mod tests {
             Err(RuntimeStateError::BusySession)
         );
         assert_eq!(
-            state.finish_session_cleanup("session", incarnation, SessionAdmission::Close, "stale"),
+            state.finish_session_cleanup("session", SessionAdmission::Close, "stale"),
             Err(MirrorError::OperationMismatch)
         );
-        assert_eq!(
-            state.finish_session_cleanup(
-                "session",
-                incarnation + 1,
-                SessionAdmission::Close,
-                "close"
-            ),
-            Err(MirrorError::StaleIncarnation)
-        );
         state
-            .finish_session_cleanup("session", incarnation, SessionAdmission::Close, "close")
+            .finish_session_cleanup("session", SessionAdmission::Close, "close")
             .unwrap();
-        state.remove("session", incarnation);
+        state.remove("session");
         assert!(state.state("session").is_none());
-        assert!(open(&mut state, "session") > incarnation);
+        open(&mut state, "session");
+        assert!(state.session("session").is_some());
     }
 
     #[test]
     fn operation_and_prompt_uncertainty_retire_in_either_order_without_losing_owner() {
         for operation_first in [true, false] {
             let mut state = state();
-            let incarnation = open(&mut state, "session");
-            state.register_new("session", incarnation);
-            let revision = state
-                .state("session")
-                .unwrap()
-                .history_revision
-                .clone()
+            open(&mut state, "session");
+            state.register_new("session");
+            let operation_id = state
+                .admit_session_turn("epoch", "session", "prompt", vec![])
                 .unwrap();
-            let TurnAdmission::Accepted { operation_id } = state
-                .admit_session_turn("epoch", "session", incarnation, &revision, "prompt", vec![])
-                .unwrap()
-            else {
-                panic!("accepted");
-            };
             state
-                .begin_exclusive(
-                    "session",
-                    incarnation,
-                    SessionOperationKind::SetMode,
-                    "control",
-                )
+                .begin_exclusive("session", SessionOperationKind::SetMode, "control")
                 .unwrap();
             state
                 .start_operation(
                     "epoch",
                     "session",
-                    incarnation,
                     "control",
                     SessionOperationKind::SetMode,
                     "request",
@@ -3423,19 +2606,17 @@ mod tests {
                 .unwrap();
             if operation_first {
                 state
-                    .mark_operation_uncertain("epoch", "session", incarnation, "control", "EOF")
+                    .mark_operation_uncertain("epoch", "session", "control", "EOF")
                     .unwrap();
                 assert!(state.state("session").unwrap().turn_execution().is_some());
             }
             state
-                .mark_prompt_uncertain("epoch", "session", incarnation, "prompt", "EOF")
+                .mark_prompt_uncertain("epoch", "session", "prompt", "EOF")
                 .unwrap();
-            state
-                .block_turn("session", incarnation, &operation_id, "EOF")
-                .unwrap();
+            state.block_turn("session", &operation_id, "EOF").unwrap();
             if !operation_first {
                 state
-                    .mark_operation_uncertain("epoch", "session", incarnation, "control", "EOF")
+                    .mark_operation_uncertain("epoch", "session", "control", "EOF")
                     .unwrap();
             }
             let owner = state.state("session").unwrap();
@@ -3448,13 +2629,12 @@ mod tests {
     }
 
     #[test]
-    fn active_turn_folds_only_adjacent_compatible_text_chunks_but_publishes_raw_deltas() {
+    fn active_turn_folds_only_adjacent_compatible_text_chunks() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
-        let before = state.seq();
         let updates = [
             json!({
                 "sessionUpdate": "agent_message_chunk",
@@ -3487,9 +2667,9 @@ mod tests {
                 "content": { "type": "text", "text": " later" }
             }),
         ];
-        for update in updates.clone() {
+        for update in updates {
             state
-                .append_runtime_update_for_test("epoch", "session", incarnation, update)
+                .append_runtime_update_for_test("epoch", "session", update)
                 .unwrap();
         }
 
@@ -3504,27 +2684,15 @@ mod tests {
         assert_eq!(retained[1]["content"]["text"], "reason carefully");
         assert_eq!(retained[2]["content"]["text"], "user");
         assert_eq!(retained[3]["content"]["text"], " later");
-
-        let published = state
-            .deltas_after(before)
-            .unwrap()
-            .into_iter()
-            .map(|delta| match delta.change {
-                RuntimeChange::TurnUpdateAppended { update, .. } => update,
-                other => panic!("unexpected retained turn delta: {other:?}"),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(published, updates);
     }
 
     #[test]
     fn active_turn_replaces_tool_fields_at_the_first_position_without_changing_start_kind() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
-        let before = state.seq();
         let updates = [
             json!({
                 "sessionUpdate": "tool_call",
@@ -3554,9 +2722,9 @@ mod tests {
                 "status": null
             }),
         ];
-        for update in updates.clone() {
+        for update in updates {
             state
-                .append_runtime_update_for_test("epoch", "session", incarnation, update)
+                .append_runtime_update_for_test("epoch", "session", update)
                 .unwrap();
         }
 
@@ -3577,24 +2745,14 @@ mod tests {
         assert_eq!(retained[0]["rawOutput"], json!({ "result": "ok" }));
         assert_eq!(retained[0]["locations"], json!([]));
         assert_eq!(retained[1]["content"]["text"], "between");
-        let published = state
-            .deltas_after(before)
-            .unwrap()
-            .into_iter()
-            .map(|delta| match delta.change {
-                RuntimeChange::TurnUpdateAppended { update, .. } => update,
-                other => panic!("unexpected retained turn delta: {other:?}"),
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(published, updates);
     }
 
     #[test]
     fn active_turn_replaces_plan_slots_in_place_and_removal_clears_only_its_slot() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
         for update in [
             json!({
@@ -3616,7 +2774,7 @@ mod tests {
             }),
         ] {
             state
-                .append_runtime_update_for_test("epoch", "session", incarnation, update)
+                .append_runtime_update_for_test("epoch", "session", update)
                 .unwrap();
         }
         let retained = state
@@ -3643,7 +2801,7 @@ mod tests {
             }),
         ] {
             state
-                .append_runtime_update_for_test("epoch", "session", incarnation, update)
+                .append_runtime_update_for_test("epoch", "session", update)
                 .unwrap();
         }
 
@@ -3671,15 +2829,14 @@ mod tests {
     #[test]
     fn invalid_fold_replacements_are_transactional_and_large_valid_merge_commits() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
         state
             .append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({
                     "sessionUpdate": "tool_call",
                     "toolCallId": "tool",
@@ -3687,29 +2844,21 @@ mod tests {
                 }),
             )
             .unwrap();
-        let before_invalid = state.snapshot();
+        let before_invalid = state.live_snapshot();
         assert_eq!(
             state.append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({ "sessionUpdate": "tool_call_update", "status": "invalid" }),
             ),
             Err(RuntimeStateError::OperationMismatch),
         );
-        assert_eq!(state.snapshot(), before_invalid);
-        assert!(
-            state
-                .deltas_after(before_invalid.through_seq)
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(state.live_snapshot(), before_invalid);
 
         assert_eq!(
             state.append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({
                     "sessionUpdate": "plan_update",
                     "plan": { "type": "markdown", "content": "missing ID" }
@@ -3717,20 +2866,13 @@ mod tests {
             ),
             Err(RuntimeStateError::OperationMismatch),
         );
-        assert_eq!(state.snapshot(), before_invalid);
-        assert!(
-            state
-                .deltas_after(before_invalid.through_seq)
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(state.live_snapshot(), before_invalid);
 
-        let before_large = state.snapshot();
+        let before_large = state.live_snapshot();
         state
             .append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({
                     "sessionUpdate": "tool_call_update",
                     "toolCallId": "tool",
@@ -3738,28 +2880,23 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert_ne!(state.snapshot(), before_large);
-        assert_eq!(
-            state.deltas_after(before_large.through_seq).unwrap().len(),
-            1
-        );
+        assert_ne!(state.live_snapshot(), before_large);
     }
 
     #[test]
-    fn ten_thousand_terminal_turns_leave_no_folded_updates_or_payload_deltas() {
+    fn ten_thousand_terminal_turns_leave_no_folded_updates() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
 
         for index in 0..10_000 {
             let operation_id = format!("turn-{index}");
             state
-                .start_prompt("epoch", "session", incarnation, &operation_id, Vec::new())
+                .start_prompt("epoch", "session", &operation_id, Vec::new())
                 .unwrap();
             state
                 .append_runtime_update_for_test(
                     "epoch",
                     "session",
-                    incarnation,
                     json!({
                         "sessionUpdate": "agent_message_chunk",
                         "messageId": operation_id,
@@ -3771,7 +2908,6 @@ mod tests {
                 .complete_prompt(
                     "epoch",
                     "session",
-                    incarnation,
                     &format!("turn-{index}"),
                     json!({ "stopReason": "end_turn" }),
                 )
@@ -3781,7 +2917,7 @@ mod tests {
         }
 
         assert!(
-            !serde_json::to_string(&state.journal.deltas)
+            !serde_json::to_string(&state.live_snapshot())
                 .unwrap()
                 .contains("turn-payload-")
         );
@@ -3796,7 +2932,6 @@ mod tests {
         let session = state.session(session_id).unwrap();
         let session_payload = serde_json::to_string(&session).unwrap();
         let active_turn = serde_json::to_string(&session.active_turn).unwrap();
-        let delta_journal = serde_json::to_string(&state.journal.deltas).unwrap();
         let mut retained_by = Vec::new();
 
         assert!(!state.operation_in_use(operation_id));
@@ -3812,9 +2947,6 @@ mod tests {
         if markers.iter().any(|marker| active_turn.contains(marker)) {
             retained_by.push("active_turn_payload");
         }
-        if markers.iter().any(|marker| delta_journal.contains(marker)) {
-            retained_by.push("delta_journal");
-        }
 
         assert!(
             retained_by.is_empty(),
@@ -3826,11 +2958,10 @@ mod tests {
     #[test]
     fn terminal_response_drops_prompt_updates_indices_and_operation_payload() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         let operation_id = start_prompt_operation(
             &mut state,
             "session",
-            incarnation,
             "success-client-intent",
             vec![json!({
                 "type": "text",
@@ -3841,7 +2972,6 @@ mod tests {
             .append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({
                     "sessionUpdate": "agent_message_chunk",
                     "messageId": "success-message-id",
@@ -3853,7 +2983,6 @@ mod tests {
             .complete_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 &operation_id,
                 json!({
                     "stopReason": "end_turn",
@@ -3877,11 +3006,10 @@ mod tests {
     #[test]
     fn prompt_error_drops_all_turn_payload_after_terminal_delivery() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         let operation_id = start_prompt_operation(
             &mut state,
             "session",
-            incarnation,
             "error-client-intent",
             vec![json!({ "type": "text", "text": "error-prompt-marker" })],
         );
@@ -3889,7 +3017,6 @@ mod tests {
             .append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({
                     "sessionUpdate": "agent_thought_chunk",
                     "content": { "type": "text", "text": "error-update-marker" }
@@ -3900,7 +3027,6 @@ mod tests {
             .fail_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 &operation_id,
                 json!({ "message": "error-result-marker" }),
             )
@@ -3921,11 +3047,10 @@ mod tests {
     #[test]
     fn transport_loss_produces_one_uncertain_terminal_then_drops_the_turn() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         let operation_id = start_prompt_operation(
             &mut state,
             "session",
-            incarnation,
             "uncertain-client-intent",
             vec![json!({
                 "type": "text",
@@ -3936,7 +3061,6 @@ mod tests {
             .append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({
                     "sessionUpdate": "tool_call_update",
                     "toolCallId": "uncertain-tool-id",
@@ -3945,13 +3069,7 @@ mod tests {
             )
             .unwrap();
         state
-            .mark_prompt_uncertain(
-                "epoch",
-                "session",
-                incarnation,
-                &operation_id,
-                "uncertain-result-marker",
-            )
+            .mark_prompt_uncertain("epoch", "session", &operation_id, "uncertain-result-marker")
             .unwrap();
 
         assert_terminal_turn_payload_was_dropped(
@@ -3969,11 +3087,10 @@ mod tests {
     #[test]
     fn new_turn_can_reuse_prior_message_and_tool_ids() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         let first_operation_id = start_prompt_operation(
             &mut state,
             "session",
-            incarnation,
             "first-client-intent",
             vec![json!("first-prompt-marker")],
         );
@@ -3981,7 +3098,6 @@ mod tests {
             .append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({
                     "sessionUpdate": "agent_message_chunk",
                     "messageId": "reused-message-id",
@@ -3993,7 +3109,6 @@ mod tests {
             .append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({
                     "sessionUpdate": "tool_call",
                     "toolCallId": "reused-tool-id",
@@ -4005,7 +3120,6 @@ mod tests {
             .complete_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 &first_operation_id,
                 json!({ "stopReason": "end_turn" }),
             )
@@ -4014,7 +3128,6 @@ mod tests {
         let second_operation_id = start_prompt_operation(
             &mut state,
             "session",
-            incarnation,
             "second-client-intent",
             vec![json!("second prompt")],
         );
@@ -4022,7 +3135,6 @@ mod tests {
             .append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({
                     "sessionUpdate": "agent_message_chunk",
                     "messageId": "reused-message-id",
@@ -4034,7 +3146,6 @@ mod tests {
             .append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({
                     "sessionUpdate": "tool_call",
                     "toolCallId": "reused-tool-id",
@@ -4055,11 +3166,10 @@ mod tests {
     #[test]
     fn turn_retirement_does_not_release_a_live_terminal() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         let operation_id = start_prompt_operation(
             &mut state,
             "session",
-            incarnation,
             "resource-client-intent",
             vec![json!("resource-prompt-marker")],
         );
@@ -4067,7 +3177,6 @@ mod tests {
             .upsert_terminal(
                 "epoch",
                 "session",
-                incarnation,
                 "live-terminal",
                 json!({
                     "terminalId": "live-terminal",
@@ -4079,7 +3188,7 @@ mod tests {
         state
             .upsert_elicitation(
                 "epoch",
-                Some(("session", incarnation)),
+                Some("session"),
                 "url-elicitation",
                 json!({ "mode": "url", "url": "https://example.test/live" }),
             )
@@ -4087,7 +3196,7 @@ mod tests {
         state
             .resolve_elicitation(
                 "epoch",
-                Some(("session", incarnation)),
+                Some("session"),
                 "url-elicitation",
                 Some("live-url-flow"),
             )
@@ -4096,7 +3205,6 @@ mod tests {
             .complete_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 &operation_id,
                 json!({
                     "stopReason": "end_turn",
@@ -4125,14 +3233,13 @@ mod tests {
     #[test]
     fn sequential_completed_turns_leave_active_and_completed_payload_bytes_at_zero() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
 
         for index in 0..32 {
             let marker = format!("sequential-turn-payload-{index}");
             let operation_id = start_prompt_operation(
                 &mut state,
                 "session",
-                incarnation,
                 &format!("sequential-intent-{index}"),
                 vec![json!({ "type": "text", "text": marker })],
             );
@@ -4140,7 +3247,6 @@ mod tests {
                 .append_runtime_update_for_test(
                     "epoch",
                     "session",
-                    incarnation,
                     json!({
                         "sessionUpdate": "agent_message_chunk",
                         "content": { "type": "text", "text": marker }
@@ -4151,7 +3257,6 @@ mod tests {
                 .complete_prompt(
                     "epoch",
                     "session",
-                    incarnation,
                     &operation_id,
                     json!({ "stopReason": "end_turn", "marker": marker }),
                 )
@@ -4162,34 +3267,27 @@ mod tests {
         assert!(session.active_turn.is_none());
 
         assert!(
-            !serde_json::to_string(&state.journal.deltas)
+            !serde_json::to_string(&state.live_snapshot())
                 .unwrap()
                 .contains("sequential-turn-payload"),
-            "delivery storage must not retain completed turn payloads"
+            "live state must not retain completed turn payloads"
         );
     }
 
     #[test]
     fn turn_terminal_event_retires_active_exactly_once() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt(
-                "epoch",
-                "session",
-                incarnation,
-                "prompt",
-                vec![json!("hello")],
-            )
+            .start_prompt("epoch", "session", "prompt", vec![json!("hello")])
             .unwrap();
         state
-            .append_runtime_update_for_test("epoch", "session", incarnation, json!("answer"))
+            .append_runtime_update_for_test("epoch", "session", json!("answer"))
             .unwrap();
         state
             .complete_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 "prompt",
                 json!({ "stopReason": "end_turn" }),
             )
@@ -4197,18 +3295,17 @@ mod tests {
 
         let session = state.session("session").unwrap();
         assert!(session.active_turn.is_none());
-        let settled_seq = state.seq();
+        let settled_seq = state.live_snapshot();
         assert_eq!(
             state.complete_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 "prompt",
                 json!({ "stopReason": "end_turn" }),
             ),
             Err(RuntimeStateError::NoActiveTurn),
         );
-        assert_eq!(state.seq(), settled_seq);
+        assert_eq!(state.live_snapshot(), settled_seq);
         assert!(state.session("session").unwrap().active_turn.is_none());
     }
 
@@ -4244,10 +3341,9 @@ mod tests {
 
         let session = state.session("session").unwrap();
         assert_eq!(
-            session.control_state["current_mode_update"]["currentModeId"],
+            session.controls.modes.as_ref().unwrap().current_mode_id,
             "plan"
         );
-        assert_eq!(session.session["modes"]["currentModeId"], "plan");
         assert!(
             !serde_json::to_string(&session)
                 .unwrap()
@@ -4263,15 +3359,13 @@ mod tests {
     #[test]
     fn cancel_request_is_nonterminal_until_prompt_settles() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
+        state.request_cancel("epoch", "session").unwrap();
         state
-            .request_cancel("epoch", "session", incarnation)
-            .unwrap();
-        state
-            .append_runtime_update_for_test("epoch", "session", incarnation, json!("after cancel"))
+            .append_runtime_update_for_test("epoch", "session", json!("after cancel"))
             .unwrap();
 
         let active = state.session("session").unwrap().active_turn.unwrap();
@@ -4280,172 +3374,24 @@ mod tests {
     }
 
     #[test]
-    fn runtime_delivery_shares_the_authoritative_turn_payload() {
-        use crate::session_mirror::TurnAdmission;
-
+    fn epoch_rejects_stale_mutations() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
-        state.register_new("session", incarnation);
-        let revision = state
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-        let TurnAdmission::Accepted { operation_id } = state
-            .admit_session_turn(
-                "epoch",
-                "session",
-                incarnation,
-                &revision,
-                "intent",
-                vec![json!({ "type": "text", "text": "hello" })],
-            )
-            .unwrap()
-        else {
-            panic!("new turn must be accepted");
-        };
-        let overlay = state
-            .state("session")
-            .unwrap()
-            .active_turn
-            .as_ref()
-            .unwrap()
-            .clone();
-        let published = state.snapshot();
-        let projected = published.sessions["session"].active_turn.as_ref().unwrap();
-        assert!(Arc::ptr_eq(&projected.prompt, &overlay.prompt));
-        assert!(Arc::ptr_eq(&projected.updates, &overlay.updates));
-
-        let update = json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "answer" } });
-        state
-            .append_turn_update("session", incarnation, &operation_id, update.clone())
-            .unwrap();
-        let overlay = state
-            .state("session")
-            .unwrap()
-            .active_turn
-            .as_ref()
-            .unwrap()
-            .clone();
-        state
-            .project_turn_update("epoch", "session", incarnation, &overlay, update.clone())
-            .unwrap();
-        let current = state
-            .session("session")
-            .unwrap()
-            .active_turn
-            .as_ref()
-            .unwrap()
-            .clone();
-        assert!(Arc::ptr_eq(&current.prompt, &overlay.prompt));
-        assert!(Arc::ptr_eq(&current.updates, &overlay.updates));
-        assert_eq!(*current.updates[0], update);
-        assert!(
-            projected.updates.is_empty(),
-            "an already published view is immutable"
-        );
-
-        let mut stale = overlay.clone();
-        stale.client_intent_id = "another-intent".to_string();
-        let before = state.snapshot();
+        open(&mut state, "session");
         assert_eq!(
-            state.project_turn_update("epoch", "session", incarnation, &stale, json!({})),
-            Err(RuntimeStateError::OperationMismatch)
-        );
-        assert_eq!(state.snapshot(), before);
-    }
-
-    #[test]
-    fn epoch_and_incarnation_reject_stale_mutations() {
-        let mut state = state();
-        let incarnation = open(&mut state, "session");
-        assert_eq!(
-            state.start_prompt("old", "session", incarnation, "prompt", Vec::new()),
+            state.start_prompt("old", "session", "prompt", Vec::new()),
             Err(RuntimeStateError::EpochMismatch),
-        );
-        assert_eq!(
-            state.start_prompt("epoch", "session", incarnation + 1, "prompt", Vec::new(),),
-            Err(RuntimeStateError::StaleIncarnation),
         );
         assert!(state.session("session").unwrap().active_turn.is_none());
     }
 
     #[test]
-    fn snapshot_plus_live_deltas_equals_uninterrupted_state() {
-        let mut state = state();
-        let a = open(&mut state, "a");
-        let snapshot = state.snapshot();
-        state
-            .start_prompt("epoch", "a", a, "prompt-a", vec![json!("A")])
-            .unwrap();
-        let b = open(&mut state, "b");
-        state
-            .start_prompt("epoch", "b", b, "prompt-b", vec![json!("B")])
-            .unwrap();
-
-        let deltas = state.deltas_after(snapshot.through_seq).unwrap();
-        let mut projection = snapshot.sessions;
-        for delta in deltas {
-            match delta.change {
-                RuntimeChange::ConnectionUpsert { .. } => {}
-                RuntimeChange::SessionUpsert { session } => {
-                    projection.insert(session.session_id.clone(), *session);
-                }
-                RuntimeChange::SessionControlUpdated {
-                    session_id,
-                    incarnation,
-                    revision,
-                    key,
-                    update,
-                    history_revision,
-                    phase,
-                    sync_error,
-                } => {
-                    let session = projection.get_mut(&session_id).unwrap();
-                    assert_eq!(session.incarnation, incarnation);
-                    assert_eq!(session.revision + 1, revision);
-                    session.control_state.insert(key, update);
-                    session.revision = revision;
-                    session.history_revision = history_revision;
-                    session.phase = phase;
-                    session.sync_error = sync_error;
-                }
-                RuntimeChange::TurnUpdateAppended {
-                    session_id,
-                    incarnation,
-                    revision,
-                    operation_id,
-                    update,
-                } => {
-                    let session = projection.get_mut(&session_id).unwrap();
-                    assert_eq!(session.incarnation, incarnation);
-                    assert_eq!(session.revision + 1, revision);
-                    let turn = session.active_turn.as_mut().unwrap();
-                    assert_eq!(turn.operation_id, operation_id);
-                    Arc::make_mut(&mut turn.updates).push(Arc::new(update));
-                    session.revision = revision;
-                }
-                RuntimeChange::TerminalUpdated { .. } => {
-                    unreachable!("this case creates no terminals")
-                }
-                RuntimeChange::SessionRemoved { session_id, .. } => {
-                    projection.remove(&session_id);
-                }
-            }
-        }
-        assert_eq!(projection, state.snapshot().sessions);
-    }
-
-    #[test]
     fn turn_retirement_never_changes_live_resources() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
             .upsert_permission(
                 "epoch",
                 "session",
-                incarnation,
                 "permission",
                 json!({ "question": "allow" }),
             )
@@ -4453,7 +3399,7 @@ mod tests {
         state
             .upsert_elicitation(
                 "epoch",
-                Some(("session", incarnation)),
+                Some("session"),
                 "elicitation",
                 json!({ "mode": "form" }),
             )
@@ -4462,7 +3408,6 @@ mod tests {
             .upsert_terminal(
                 "epoch",
                 "session",
-                incarnation,
                 "terminal",
                 json!({ "output": "running" }),
             )
@@ -4470,19 +3415,12 @@ mod tests {
         for index in 0..3 {
             let operation_id = format!("prompt-{index}");
             state
-                .start_prompt(
-                    "epoch",
-                    "session",
-                    incarnation,
-                    &operation_id,
-                    vec![json!(index)],
-                )
+                .start_prompt("epoch", "session", &operation_id, vec![json!(index)])
                 .unwrap();
             state
                 .complete_prompt(
                     "epoch",
                     "session",
-                    incarnation,
                     &operation_id,
                     json!({ "stopReason": "end_turn" }),
                 )
@@ -4498,15 +3436,14 @@ mod tests {
     #[test]
     fn active_turn_accounting_does_not_reject_a_large_valid_update() {
         let mut state = RuntimeState::new("epoch");
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
         state
             .append_runtime_update_for_test(
                 "epoch",
                 "session",
-                incarnation,
                 json!({ "content": "x".repeat(512) }),
             )
             .unwrap();
@@ -4521,9 +3458,7 @@ mod tests {
                 .len(),
             1
         );
-        state
-            .request_cancel("epoch", "session", incarnation)
-            .unwrap();
+        state.request_cancel("epoch", "session").unwrap();
         assert!(
             state
                 .session("session")
@@ -4536,57 +3471,24 @@ mod tests {
     }
 
     #[test]
-    fn streaming_turn_deltas_do_not_republish_the_full_active_tail() {
-        let mut state = RuntimeState::new("epoch");
-        let incarnation = open(&mut state, "session");
-        state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
-            .unwrap();
-        let before = state.seq();
-        for index in 0..100 {
-            state
-                .append_runtime_update_for_test(
-                    "epoch",
-                    "session",
-                    incarnation,
-                    json!({ "index": index, "text": "x".repeat(128) }),
-                )
-                .unwrap();
-        }
-
-        let deltas = state.deltas_after(before).unwrap();
-        let sizes = deltas.iter().map(serialized_len).collect::<Vec<_>>();
-        assert_eq!(sizes.len(), 100);
-        assert!(
-            sizes.last().unwrap() <= &(sizes[0] * 2),
-            "constant-sized chunks must produce constant-sized deltas: {sizes:?}"
-        );
-        assert!(
-            sizes.iter().sum::<usize>() <= sizes[0] * sizes.len() * 2,
-            "stream publication must grow linearly with the chunk count"
-        );
-    }
-
-    #[test]
     fn controls_and_close_coexist_with_an_active_prompt() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
         for kind in [
             SessionOperationKind::SetMode,
             SessionOperationKind::SetConfig,
         ] {
             state
-                .start_operation("epoch", "session", incarnation, "control", kind, "changing")
+                .start_operation("epoch", "session", "control", kind, "changing")
                 .unwrap();
             assert!(state.session("session").unwrap().active_turn.is_some());
             state
                 .fail_operation(
                     "epoch",
                     "session",
-                    incarnation,
                     "control",
                     kind,
                     json!({"message":"rejected"}),
@@ -4597,7 +3499,6 @@ mod tests {
             .start_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "close",
                 SessionOperationKind::Close,
                 "closing",
@@ -4607,7 +3508,6 @@ mod tests {
             .complete_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 "prompt",
                 json!({"stopReason":"cancelled"}),
             )
@@ -4616,28 +3516,25 @@ mod tests {
             state.session("session").unwrap().lifecycle,
             SessionLifecycle::Closing
         );
-        state
-            .close_session("epoch", "session", incarnation, "close")
-            .unwrap();
+        state.close_session("epoch", "session", "close").unwrap();
         assert!(state.session("session").is_none());
     }
 
     #[test]
     fn different_sessions_progress_independently() {
         let mut state = state();
-        let a = open(&mut state, "a");
-        let b = open(&mut state, "b");
+        open(&mut state, "a");
+        open(&mut state, "b");
         state
-            .start_prompt("epoch", "a", a, "prompt-a", Vec::new())
+            .start_prompt("epoch", "a", "prompt-a", Vec::new())
             .unwrap();
         state
-            .start_prompt("epoch", "b", b, "prompt-b", Vec::new())
+            .start_prompt("epoch", "b", "prompt-b", Vec::new())
             .unwrap();
         assert_eq!(
             state.start_operation(
                 "epoch",
                 "a",
-                a,
                 "close-a",
                 SessionOperationKind::Close,
                 "closing",
@@ -4648,7 +3545,6 @@ mod tests {
             .complete_prompt(
                 "epoch",
                 "b",
-                b,
                 "prompt-b",
                 json!({ "stopReason": "end_turn" }),
             )
@@ -4660,15 +3556,14 @@ mod tests {
     #[test]
     fn possible_agent_commit_is_reported_as_uncertain() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
         state
             .mark_prompt_uncertain(
                 "epoch",
                 "session",
-                incarnation,
                 "prompt",
                 "transport lost after dispatch",
             )
@@ -4680,34 +3575,24 @@ mod tests {
     }
 
     #[test]
-    fn uncertain_prompt_terminal_is_one_atomic_commit() {
+    fn uncertain_prompt_terminal_retires_the_turn_in_one_transition() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
-        let before = state.seq();
+        let before = state.live_snapshot();
 
         state
-            .mark_prompt_uncertain(
-                "epoch",
-                "session",
-                incarnation,
-                "prompt",
-                "response lost after dispatch",
-            )
+            .mark_prompt_uncertain("epoch", "session", "prompt", "response lost after dispatch")
             .unwrap();
 
-        assert_eq!(state.seq(), before + 1);
-        let deltas = state.deltas_after(before).unwrap();
-        assert_eq!(deltas.len(), 1);
-        let RuntimeChange::SessionUpsert { session } = &deltas[0].change else {
-            panic!("uncertain prompt did not publish a session update")
-        };
+        assert_ne!(state.live_snapshot(), before);
+        let session = state.session("session").unwrap();
         assert_eq!(session.lifecycle, SessionLifecycle::Uncertain);
         assert!(session.active_turn.is_none());
         assert!(
-            !serde_json::to_string(&deltas)
+            !serde_json::to_string(&state.live_snapshot())
                 .unwrap()
                 .contains("response lost after dispatch")
         );
@@ -4716,35 +3601,23 @@ mod tests {
     #[test]
     fn prompt_failure_retires_partial_turn_and_operation_payload() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         let operation_id = "prompt".to_string();
         state
-            .start_prompt(
-                "epoch",
-                "session",
-                incarnation,
-                &operation_id,
-                vec![json!("hello")],
-            )
+            .start_prompt("epoch", "session", &operation_id, vec![json!("hello")])
             .unwrap();
         state
-            .append_runtime_update_for_test("epoch", "session", incarnation, json!("partial"))
+            .append_runtime_update_for_test("epoch", "session", json!("partial"))
             .unwrap();
         state
-            .fail_prompt(
-                "epoch",
-                "session",
-                incarnation,
-                &operation_id,
-                json!({ "code": -32000 }),
-            )
+            .fail_prompt("epoch", "session", &operation_id, json!({ "code": -32000 }))
             .unwrap();
 
         assert!(!state.operation_in_use(&operation_id));
         let session = state.session("session").unwrap();
         assert!(session.active_turn.is_none());
         assert_eq!(
-            state.append_runtime_update_for_test("epoch", "session", incarnation, json!("late")),
+            state.append_runtime_update_for_test("epoch", "session", json!("late")),
             Err(RuntimeStateError::NoActiveTurn),
         );
     }
@@ -4752,19 +3625,16 @@ mod tests {
     #[test]
     fn cancelled_prompt_response_retires_the_intent_outcome() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         let operation_id = "prompt".to_string();
         state
-            .start_prompt("epoch", "session", incarnation, &operation_id, Vec::new())
+            .start_prompt("epoch", "session", &operation_id, Vec::new())
             .unwrap();
-        state
-            .request_cancel("epoch", "session", incarnation)
-            .unwrap();
+        state.request_cancel("epoch", "session").unwrap();
         state
             .complete_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 &operation_id,
                 json!({ "stopReason": "cancelled" }),
             )
@@ -4777,12 +3647,11 @@ mod tests {
     #[test]
     fn resolving_an_interaction_twice_is_idempotent() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
             .upsert_permission(
                 "epoch",
                 "session",
-                incarnation,
                 "permission",
                 json!({ "options": ["allow"] }),
             )
@@ -4790,124 +3659,26 @@ mod tests {
 
         assert_eq!(
             state
-                .resolve_permission("epoch", "session", incarnation, "permission")
+                .resolve_permission("epoch", "session", "permission")
                 .unwrap(),
             InteractionResolution::Applied,
         );
-        let settled_seq = state.seq();
+        let settled_seq = state.live_snapshot();
         assert_eq!(
             state
-                .resolve_permission("epoch", "session", incarnation, "permission")
+                .resolve_permission("epoch", "session", "permission")
                 .unwrap(),
             InteractionResolution::AlreadyResolved,
         );
-        assert_eq!(state.seq(), settled_seq);
-    }
-
-    #[test]
-    fn permission_response_is_visible_and_exactly_correlated() {
-        let mut state = state();
-        let incarnation = open(&mut state, "session");
-        let response_operation = "permission-response".to_string();
-        state
-            .upsert_permission(
-                "epoch",
-                "session",
-                incarnation,
-                "permission",
-                json!({ "options": ["allow"] }),
-            )
-            .unwrap();
-
-        assert_eq!(
-            state
-                .begin_permission_response(
-                    "epoch",
-                    "session",
-                    incarnation,
-                    "permission",
-                    &response_operation,
-                )
-                .unwrap(),
-            InteractionResponseStart::Applied,
-        );
-        let responding_seq = state.seq();
-        assert_eq!(
-            state.session("session").unwrap().permissions["permission"]
-                .responding_operation_id
-                .as_deref(),
-            Some(response_operation.as_str()),
-        );
-        assert_eq!(
-            state
-                .begin_permission_response(
-                    "epoch",
-                    "session",
-                    incarnation,
-                    "permission",
-                    &response_operation,
-                )
-                .unwrap(),
-            InteractionResponseStart::Duplicate,
-        );
-        assert_eq!(state.seq(), responding_seq);
-        assert_eq!(
-            state.begin_permission_response(
-                "epoch",
-                "session",
-                incarnation,
-                "permission",
-                "response-2",
-            ),
-            Err(RuntimeStateError::InteractionCollision),
-        );
-
-        let before_stale_completion = state.snapshot();
-        assert_eq!(
-            state.complete_permission_response(
-                "epoch",
-                "session",
-                incarnation,
-                "permission",
-                "stale-response",
-            ),
-            Err(RuntimeStateError::OperationMismatch),
-        );
-        assert_eq!(state.snapshot(), before_stale_completion);
-        assert_eq!(
-            state
-                .complete_permission_response(
-                    "epoch",
-                    "session",
-                    incarnation,
-                    "permission",
-                    &response_operation,
-                )
-                .unwrap(),
-            InteractionResolution::Applied,
-        );
-        assert!(state.session("session").unwrap().permissions.is_empty());
-        assert!(!state.operation_in_use(&response_operation));
-    }
-
-    #[test]
-    fn delta_resume_rejects_future_sequence_and_preserves_all_deltas() {
-        let mut state = RuntimeState::new("epoch");
-        open(&mut state, "a");
-        open(&mut state, "b");
-        open(&mut state, "c");
-
-        assert!(state.deltas_after(state.seq() + 1).is_none());
-        assert_eq!(state.deltas_after(0).unwrap().len(), 3);
-        assert_eq!(state.deltas_after(1).unwrap().len(), 2);
+        assert_eq!(state.live_snapshot(), settled_seq);
     }
 
     #[test]
     fn close_then_delete_is_irreversible_and_partial_failure_stays_closed() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_delete("epoch", "session", incarnation, "delete-operation")
+            .start_delete("epoch", "session", "delete-operation")
             .unwrap();
         assert_eq!(
             state.session("session").unwrap().lifecycle,
@@ -4915,7 +3686,7 @@ mod tests {
         );
 
         state
-            .delete_close_succeeded("epoch", "session", incarnation, "delete-operation")
+            .delete_close_succeeded("epoch", "session", "delete-operation")
             .unwrap();
         assert_eq!(
             state.session("session").unwrap().lifecycle,
@@ -4926,7 +3697,6 @@ mod tests {
             .fail_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "delete-operation",
                 SessionOperationKind::Delete,
                 json!("delete failed"),
@@ -4937,39 +3707,33 @@ mod tests {
         assert!(session.operation.is_none());
         assert!(!state.operation_in_use("delete-operation"));
         assert_eq!(
-            state.start_prompt("epoch", "session", incarnation, "late", Vec::new()),
+            state.start_prompt("epoch", "session", "late", Vec::new()),
             Err(RuntimeStateError::SessionNotActive),
         );
     }
 
     #[test]
-    fn reopening_a_closed_session_uses_a_new_incarnation() {
+    fn reopening_a_closed_session_starts_without_its_old_turn() {
         let mut state = state();
-        let first = open(&mut state, "session");
+        open(&mut state, "session");
         state
             .start_operation(
                 "epoch",
                 "session",
-                first,
                 "close",
                 SessionOperationKind::Close,
                 "closing",
             )
             .unwrap();
+        state.close_session("epoch", "session", "close").unwrap();
         state
-            .close_session("epoch", "session", first, "close")
+            .finish_session_cleanup("session", SessionAdmission::Close, "close")
             .unwrap();
-        state
-            .finish_session_cleanup("session", first, SessionAdmission::Close, "close")
-            .unwrap();
-        let second = open(&mut state, "session");
+        open(&mut state, "session");
 
-        assert_ne!(first, second);
-        assert_eq!(
-            state.start_prompt("epoch", "session", first, "stale", Vec::new()),
-            Err(RuntimeStateError::StaleIncarnation),
-        );
-        assert!(state.session("session").unwrap().active_turn.is_none());
+        let reopened = state.session("session").unwrap();
+        assert_eq!(reopened.lifecycle, SessionLifecycle::Active);
+        assert!(reopened.active_turn.is_none());
     }
 
     #[test]
@@ -4979,7 +3743,7 @@ mod tests {
             { "id": "build", "name": "Build" }, { "id": "plan", "name": "Plan" }
         ] });
         let options = json!([{ "id": "verbose", "name": "Verbose", "type": "boolean", "currentValue": false }]);
-        let incarnation = state
+        state
             .open_new(
                 "epoch",
                 "session",
@@ -4987,13 +3751,21 @@ mod tests {
                 json!({ "modes": modes, "configOptions": options }),
             )
             .unwrap();
-        assert_eq!(state.live("session").unwrap().config_options(), &options);
+        assert_eq!(
+            Value::from(
+                state
+                    .live("session")
+                    .unwrap()
+                    .controls
+                    .config_options
+                    .clone()
+            ),
+            options
+        );
         state
             .update_control_state(
                 "epoch",
                 "session",
-                incarnation,
-                "current_mode_update",
                 json!({ "sessionUpdate": "current_mode_update", "currentModeId": "plan" }),
             )
             .unwrap();
@@ -5001,20 +3773,19 @@ mod tests {
             .update_control_state(
                 "epoch",
                 "session",
-                incarnation,
-                "config_option_update",
                 json!({ "sessionUpdate": "config_option_update", "configOptions": [] }),
             )
             .unwrap();
         let live = state.live("session").unwrap();
-        assert_eq!(live.modes(), Some(&modes));
-        assert_eq!(live.current_mode_id(), Some("plan"));
-        assert_eq!(live.config_options(), &json!([]));
-        crate::semantic::validate_session_mode_reference(live.modes(), "build").unwrap();
-        crate::semantic::validate_session_mode_reference(live.modes(), "plan").unwrap();
+        let live_modes = serde_json::to_value(&live.controls.modes).unwrap();
+        assert_eq!(live_modes["availableModes"], modes["availableModes"]);
+        assert_eq!(live_modes["currentModeId"], "plan");
+        assert_eq!(live.controls.config_options, Some(Vec::new()));
+        crate::semantic::validate_session_mode_reference(Some(&live_modes), "build").unwrap();
+        crate::semantic::validate_session_mode_reference(Some(&live_modes), "plan").unwrap();
         assert!(
             crate::semantic::validate_session_config_reference(
-                live.config_options(),
+                &Value::from(live.controls.config_options.clone()),
                 "verbose",
                 &json!(true)
             )
@@ -5022,43 +3793,38 @@ mod tests {
         );
         // An authoritative response replaces both the baseline and its overlay.
         state
-            .start_reload(
-                "epoch",
-                "session",
-                incarnation,
-                "reload",
-                SessionOperationKind::Load,
-            )
+            .start_reload("epoch", "session", "reload", SessionOperationKind::Load)
             .unwrap();
         state
             .complete_reload(
                 "epoch",
                 "session",
-                incarnation,
                 "reload",
                 json!({ "modes": modes, "configOptions": options }),
             )
             .unwrap();
         let live = state.live("session").unwrap();
-        assert_eq!(live.current_mode_id(), Some("build"));
-        assert_eq!(live.config_options(), &options);
+        assert_eq!(
+            live.controls.modes.as_ref().unwrap().current_mode_id,
+            "build"
+        );
+        assert_eq!(Value::from(live.controls.config_options.clone()), options);
     }
 
     #[test]
     fn fork_keeps_only_target_control_metadata() {
         let mut state = state();
-        let source = open(&mut state, "source");
+        open(&mut state, "source");
         state
-            .start_prompt("epoch", "source", source, "prompt", vec![json!("Q")])
+            .start_prompt("epoch", "source", "prompt", vec![json!("Q")])
             .unwrap();
         state
-            .append_runtime_update_for_test("epoch", "source", source, json!("A"))
+            .append_runtime_update_for_test("epoch", "source", json!("A"))
             .unwrap();
         state
             .complete_prompt(
                 "epoch",
                 "source",
-                source,
                 "prompt",
                 json!({ "stopReason": "end_turn" }),
             )
@@ -5067,19 +3833,12 @@ mod tests {
             .upsert_permission(
                 "epoch",
                 "source",
-                source,
                 "permission",
                 json!({ "question": "allow" }),
             )
             .unwrap();
         state
-            .upsert_terminal(
-                "epoch",
-                "source",
-                source,
-                "terminal",
-                json!({ "output": "live" }),
-            )
+            .upsert_terminal("epoch", "source", "terminal", json!({ "output": "live" }))
             .unwrap();
 
         state
@@ -5088,7 +3847,7 @@ mod tests {
                 "derived",
                 "/derived",
                 json!({ "sessionId": "derived" }),
-                ("source", source),
+                "source",
                 None,
             )
             .unwrap();
@@ -5096,9 +3855,10 @@ mod tests {
         assert!(derived.permissions.is_empty());
         assert!(derived.terminals.is_empty());
         assert!(derived.active_turn.is_none());
+        // The source's prompt and update are the JSON strings "Q" and "A".
         let derived_payload = serde_json::to_string(&derived).unwrap();
-        assert!(!derived_payload.contains("Q"));
-        assert!(!derived_payload.contains("A"));
+        assert!(!derived_payload.contains(r#""Q""#));
+        assert!(!derived_payload.contains(r#""A""#));
 
         state
             .open_forked(
@@ -5106,7 +3866,7 @@ mod tests {
                 "replayed",
                 "/replayed",
                 json!({ "sessionId": "replayed" }),
-                ("source", source),
+                "source",
                 Some(vec![
                     json!({
                         "sessionUpdate": "agent_message_chunk",
@@ -5121,7 +3881,7 @@ mod tests {
             .unwrap();
         let replayed = state.session("replayed").unwrap();
         assert_eq!(
-            replayed.control_state["current_mode_update"]["currentModeId"],
+            replayed.controls.modes.as_ref().unwrap().current_mode_id,
             "plan"
         );
         assert!(
@@ -5134,14 +3894,14 @@ mod tests {
     #[test]
     fn operation_identity_cannot_be_active_in_two_sessions() {
         let mut state = state();
-        let a = open(&mut state, "a");
-        let b = open(&mut state, "b");
+        open(&mut state, "a");
+        open(&mut state, "b");
         state
-            .start_prompt("epoch", "a", a, "same-operation", Vec::new())
+            .start_prompt("epoch", "a", "same-operation", Vec::new())
             .unwrap();
 
         assert_eq!(
-            state.start_prompt("epoch", "b", b, "same-operation", Vec::new()),
+            state.start_prompt("epoch", "b", "same-operation", Vec::new()),
             Err(RuntimeStateError::OperationCollision),
         );
         assert!(state.session("a").unwrap().active_turn.is_some());
@@ -5151,23 +3911,22 @@ mod tests {
     #[test]
     fn retired_operation_identity_can_be_reused() {
         let mut state = state();
-        let a = open(&mut state, "a");
-        let b = open(&mut state, "b");
+        open(&mut state, "a");
+        open(&mut state, "b");
         state
-            .start_prompt("epoch", "a", a, "same-operation", Vec::new())
+            .start_prompt("epoch", "a", "same-operation", Vec::new())
             .unwrap();
         state
             .complete_prompt(
                 "epoch",
                 "a",
-                a,
                 "same-operation",
                 json!({ "stopReason": "end_turn" }),
             )
             .unwrap();
         assert_eq!(
             state
-                .start_prompt("epoch", "b", b, "same-operation", Vec::new())
+                .start_prompt("epoch", "b", "same-operation", Vec::new())
                 .unwrap(),
             "same-operation"
         );
@@ -5178,20 +3937,16 @@ mod tests {
     #[test]
     fn duplicate_cancel_request_is_idempotent() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
-        state
-            .request_cancel("epoch", "session", incarnation)
-            .unwrap();
-        let first_cancel_seq = state.seq();
+        state.request_cancel("epoch", "session").unwrap();
+        let first_cancel_seq = state.live_snapshot();
 
-        state
-            .request_cancel("epoch", "session", incarnation)
-            .unwrap();
+        state.request_cancel("epoch", "session").unwrap();
 
-        assert_eq!(state.seq(), first_cancel_seq);
+        assert_eq!(state.live_snapshot(), first_cancel_seq);
         assert!(
             state
                 .session("session")
@@ -5204,20 +3959,17 @@ mod tests {
     }
 
     #[test]
-    fn sealed_turn_drops_cancel_flag_and_cleans_owned_interactions() {
+    fn a_sealed_turn_drops_its_cancel_flag_and_ends_no_interaction() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
-        state
-            .request_cancel("epoch", "session", incarnation)
-            .unwrap();
+        state.request_cancel("epoch", "session").unwrap();
         state
             .upsert_permission(
                 "epoch",
                 "session",
-                incarnation,
                 "permission",
                 json!({ "question": "allow" }),
             )
@@ -5225,7 +3977,7 @@ mod tests {
         state
             .upsert_elicitation(
                 "epoch",
-                Some(("session", incarnation)),
+                Some("session"),
                 "elicitation",
                 json!({ "mode": "form" }),
             )
@@ -5235,72 +3987,40 @@ mod tests {
             .complete_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 "prompt",
                 json!({ "stopReason": "cancelled" }),
             )
             .unwrap();
 
+        // The turn is over; the interactions the Agent asked of the session are still its own
+        // (memory model §8.2), and nothing answers their responders.
         let session = state.session("session").unwrap();
         assert!(session.active_turn.is_none());
-        assert!(session.permissions.is_empty());
-        assert!(session.elicitations.is_empty());
-        assert_eq!(
-            state.take_effects(),
-            vec![
-                RuntimeEffect::CancelPermissionResponder {
-                    session_id: "session".to_string(),
-                    incarnation: incarnation,
-                    interaction_id: "permission".to_string(),
-                },
-                RuntimeEffect::CancelElicitationResponder {
-                    session_id: Some("session".to_string()),
-                    incarnation: Some(incarnation),
-                    interaction_id: "elicitation".to_string(),
-                },
-            ]
-        );
+        assert!(session.permissions.contains_key("permission"));
+        assert!(session.elicitations.contains_key("elicitation"));
         assert!(state.take_effects().is_empty());
     }
 
     #[test]
     fn duplicate_permission_request_never_overwrites_the_original() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         assert_eq!(
             state
-                .upsert_permission(
-                    "epoch",
-                    "session",
-                    incarnation,
-                    "permission",
-                    json!({ "question": "A" }),
-                )
+                .upsert_permission("epoch", "session", "permission", json!({ "question": "A" }),)
                 .unwrap(),
             InteractionUpsert::Inserted,
         );
-        let inserted_seq = state.seq();
+        let inserted_seq = state.live_snapshot();
         assert_eq!(
             state
-                .upsert_permission(
-                    "epoch",
-                    "session",
-                    incarnation,
-                    "permission",
-                    json!({ "question": "A" }),
-                )
+                .upsert_permission("epoch", "session", "permission", json!({ "question": "A" }),)
                 .unwrap(),
             InteractionUpsert::Duplicate,
         );
-        assert_eq!(state.seq(), inserted_seq);
+        assert_eq!(state.live_snapshot(), inserted_seq);
         assert_eq!(
-            state.upsert_permission(
-                "epoch",
-                "session",
-                incarnation,
-                "permission",
-                json!({ "question": "B" }),
-            ),
+            state.upsert_permission("epoch", "session", "permission", json!({ "question": "B" }),),
             Err(RuntimeStateError::InteractionCollision),
         );
         assert_eq!(
@@ -5312,12 +4032,11 @@ mod tests {
     #[test]
     fn released_terminal_cannot_be_resurrected_by_late_state() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
             .upsert_terminal(
                 "epoch",
                 "session",
-                incarnation,
                 "terminal",
                 json!({ "output": "running", "released": false }),
             )
@@ -5326,26 +4045,24 @@ mod tests {
             .upsert_terminal(
                 "epoch",
                 "session",
-                incarnation,
                 "terminal",
                 json!({ "output": "done", "released": true }),
             )
             .unwrap();
-        let released_seq = state.seq();
+        let released_seq = state.live_snapshot();
 
         assert_eq!(
             state
                 .upsert_terminal(
                     "epoch",
                     "session",
-                    incarnation,
                     "terminal",
                     json!({ "output": "late", "released": false }),
                 )
                 .unwrap(),
             TerminalUpsert::Stale,
         );
-        assert_eq!(state.seq(), released_seq);
+        assert_eq!(state.live_snapshot(), released_seq);
         assert!(
             !state
                 .session("session")
@@ -5354,7 +4071,7 @@ mod tests {
                 .contains_key("terminal")
         );
         assert!(
-            !serde_json::to_string(&state.snapshot())
+            !serde_json::to_string(&state.live_snapshot())
                 .unwrap()
                 .contains("done")
         );
@@ -5363,37 +4080,23 @@ mod tests {
     #[test]
     fn closing_a_session_releases_resources_once() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .upsert_terminal(
-                "epoch",
-                "session",
-                incarnation,
-                "terminal",
-                json!({ "released": false }),
-            )
+            .upsert_terminal("epoch", "session", "terminal", json!({ "released": false }))
             .unwrap();
         state
             .start_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "close",
                 SessionOperationKind::Close,
                 "closing",
             )
             .unwrap();
-        let before_close = state.seq();
-        state
-            .close_session("epoch", "session", incarnation, "close")
-            .unwrap();
+        state.close_session("epoch", "session", "close").unwrap();
 
         assert!(state.operation_in_use("close"));
-        let close_delta = &state.deltas_after(before_close).unwrap()[0];
-        assert!(matches!(
-            close_delta.change,
-            RuntimeChange::SessionRemoved { .. }
-        ));
+        assert!(state.session("session").is_none());
         assert_eq!(
             state.take_effects(),
             vec![RuntimeEffect::ReleaseTerminal {
@@ -5403,7 +4106,7 @@ mod tests {
         );
         assert!(state.take_effects().is_empty());
         state
-            .finish_session_cleanup("session", incarnation, SessionAdmission::Close, "close")
+            .finish_session_cleanup("session", SessionAdmission::Close, "close")
             .unwrap();
         assert!(!state.operation_in_use("close"));
     }
@@ -5411,18 +4114,17 @@ mod tests {
     #[test]
     fn retrying_delete_from_closed_never_resurrects_the_session() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_delete("epoch", "session", incarnation, "first-delete")
+            .start_delete("epoch", "session", "first-delete")
             .unwrap();
         state
-            .delete_close_succeeded("epoch", "session", incarnation, "first-delete")
+            .delete_close_succeeded("epoch", "session", "first-delete")
             .unwrap();
         state
             .fail_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "first-delete",
                 SessionOperationKind::Delete,
                 json!("delete failed"),
@@ -5430,7 +4132,7 @@ mod tests {
             .unwrap();
 
         state
-            .start_delete("epoch", "session", incarnation, "retry-delete")
+            .start_delete("epoch", "session", "retry-delete")
             .unwrap();
         let retrying = state.session("session").unwrap();
         assert_eq!(retrying.lifecycle, SessionLifecycle::Deleting);
@@ -5439,7 +4141,6 @@ mod tests {
             .fail_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "retry-delete",
                 SessionOperationKind::Delete,
                 json!("delete failed"),
@@ -5455,31 +4156,22 @@ mod tests {
     #[test]
     fn delete_close_success_releases_resources_before_delete_response() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
             .upsert_permission(
                 "epoch",
                 "session",
-                incarnation,
                 "permission",
                 json!({ "question": "allow" }),
             )
             .unwrap();
         state
-            .upsert_terminal(
-                "epoch",
-                "session",
-                incarnation,
-                "terminal",
-                json!({ "released": false }),
-            )
+            .upsert_terminal("epoch", "session", "terminal", json!({ "released": false }))
             .unwrap();
-        state
-            .start_delete("epoch", "session", incarnation, "delete")
-            .unwrap();
+        state.start_delete("epoch", "session", "delete").unwrap();
 
         state
-            .delete_close_succeeded("epoch", "session", incarnation, "delete")
+            .delete_close_succeeded("epoch", "session", "delete")
             .unwrap();
 
         let session = state.session("session").unwrap();
@@ -5490,7 +4182,6 @@ mod tests {
             vec![
                 RuntimeEffect::CancelPermissionResponder {
                     session_id: "session".to_string(),
-                    incarnation: incarnation,
                     interaction_id: "permission".to_string(),
                 },
                 RuntimeEffect::ReleaseTerminal {
@@ -5502,77 +4193,65 @@ mod tests {
     }
 
     #[test]
-    fn delete_success_removes_once_and_old_incarnation_stays_stale_after_reopen() {
+    fn delete_success_removes_once_and_a_late_completion_cannot_delete_a_reopened_session() {
         let mut state = state();
-        let first = open(&mut state, "session");
+        open(&mut state, "session");
+        state.start_delete("epoch", "session", "delete").unwrap();
         state
-            .start_delete("epoch", "session", first, "delete")
+            .delete_close_succeeded("epoch", "session", "delete")
             .unwrap();
-        state
-            .delete_close_succeeded("epoch", "session", first, "delete")
-            .unwrap();
-        let before = state.seq();
+        let before = state.live_snapshot();
 
-        state
-            .complete_delete("epoch", "session", first, "delete")
-            .unwrap();
+        state.complete_delete("epoch", "session", "delete").unwrap();
 
-        assert_eq!(state.seq(), before + 1);
+        assert_ne!(state.live_snapshot(), before);
         assert!(state.session("session").is_none());
         state
-            .finish_session_cleanup("session", first, SessionAdmission::Delete, "delete")
+            .finish_session_cleanup("session", SessionAdmission::Delete, "delete")
             .unwrap();
-        let second = open(&mut state, "session");
-        assert_ne!(first, second);
+        open(&mut state, "session");
         assert_eq!(
-            state.complete_delete("epoch", "session", first, "delete"),
-            Err(RuntimeStateError::StaleIncarnation),
+            state.complete_delete("epoch", "session", "delete"),
+            Err(RuntimeStateError::OperationMismatch),
         );
+        assert!(state.session("session").is_some());
     }
 
     #[test]
     fn uncertain_delete_is_one_terminal_transition_and_blocks_mutation() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
-        state
-            .start_delete("epoch", "session", incarnation, "delete")
-            .unwrap();
-        let before = state.seq();
+        open(&mut state, "session");
+        state.start_delete("epoch", "session", "delete").unwrap();
+        let before = state.live_snapshot();
 
         state
-            .mark_operation_uncertain(
-                "epoch",
-                "session",
-                incarnation,
-                "delete",
-                "close response was lost",
-            )
+            .mark_operation_uncertain("epoch", "session", "delete", "close response was lost")
             .unwrap();
 
-        assert_eq!(state.seq(), before + 1);
+        assert_ne!(state.live_snapshot(), before);
         let session = state.session("session").unwrap();
         assert_eq!(session.lifecycle, SessionLifecycle::Uncertain);
         assert_eq!(session.operation.as_ref().unwrap().stage, "uncertain");
         assert_eq!(
-            state.start_prompt("epoch", "session", incarnation, "prompt", Vec::new()),
+            state.start_prompt("epoch", "session", "prompt", Vec::new()),
             Err(RuntimeStateError::SessionNotActive),
         );
     }
 
     #[test]
     fn independent_session_transitions_commute() {
-        fn run(a_first: bool) -> RuntimeSnapshot {
+        fn run(a_first: bool) -> LiveSnapshot {
             let mut state = state();
-            let a = open(&mut state, "a");
-            let b = open(&mut state, "b");
+            open(&mut state, "a");
+            open(&mut state, "b");
             let update_a = |state: &mut RuntimeState| {
                 state
-                    .start_prompt("epoch", "a", a, "prompt-a", vec![json!("A")])
+                    .start_prompt("epoch", "a", "prompt-a", vec![json!("A")])
                     .unwrap();
             };
             let update_b = |state: &mut RuntimeState| {
                 state
-                    .start_prompt("epoch", "b", b, "prompt-b", vec![json!("B")])
+                    .start_prompt("epoch", "b", "prompt-b", vec![json!("B")])
                     .unwrap();
             };
             if a_first {
@@ -5582,7 +4261,7 @@ mod tests {
                 update_b(&mut state);
                 update_a(&mut state);
             }
-            state.snapshot()
+            state.live_snapshot()
         }
 
         assert_eq!(run(true).sessions, run(false).sessions);
@@ -5591,18 +4270,16 @@ mod tests {
     #[test]
     fn terminal_result_is_not_retained_after_turn_retirement() {
         let mut state = RuntimeState::new("epoch");
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         let operation_id = "prompt".to_string();
         state
-            .start_prompt("epoch", "session", incarnation, &operation_id, Vec::new())
+            .start_prompt("epoch", "session", &operation_id, Vec::new())
             .unwrap();
-        let before = state.seq();
 
         state
             .complete_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 &operation_id,
                 json!({ "stopReason": "end_turn" }),
             )
@@ -5610,96 +4287,38 @@ mod tests {
 
         assert!(state.session("session").unwrap().active_turn.is_none());
         assert!(!state.operation_in_use(&operation_id));
-        let deltas = state.deltas_after(before).unwrap();
-        assert_eq!(deltas.len(), 1);
         assert!(
-            !serde_json::to_string(&deltas)
+            !serde_json::to_string(&state.live_snapshot())
                 .unwrap()
                 .contains("stopReason")
         );
     }
 
     #[test]
-    fn rejected_transition_is_revision_and_delta_neutral() {
+    fn rejected_transition_leaves_live_state_unchanged() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "active", Vec::new())
+            .start_prompt("epoch", "session", "active", Vec::new())
             .unwrap();
-        let before = state.snapshot();
+        let before = state.live_snapshot();
 
         assert_eq!(
-            state.start_prompt("epoch", "session", incarnation, "rejected", Vec::new()),
+            state.start_prompt("epoch", "session", "rejected", Vec::new()),
             Err(RuntimeStateError::BusySession),
         );
 
-        assert_eq!(state.snapshot(), before);
-        assert!(state.deltas_after(before.through_seq).unwrap().is_empty());
-    }
-
-    #[test]
-    fn terminal_retirement_invalidates_payload_bearing_delta_prefix() {
-        let mut state = state();
-        let incarnation = open(&mut state, "session");
-        let other_incarnation = open(&mut state, "other");
-        let before = state.snapshot();
-        state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
-            .unwrap();
-        state
-            .append_runtime_update_for_test("epoch", "session", incarnation, json!("answer"))
-            .unwrap();
-        state
-            .start_prompt(
-                "epoch",
-                "other",
-                other_incarnation,
-                "other-prompt",
-                Vec::new(),
-            )
-            .unwrap();
-        state
-            .append_runtime_update_for_test(
-                "epoch",
-                "other",
-                other_incarnation,
-                json!("other answer"),
-            )
-            .unwrap();
-        state
-            .complete_prompt(
-                "epoch",
-                "session",
-                incarnation,
-                "prompt",
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-
-        assert!(state.deltas_after(before.through_seq).is_none());
-        let suffix = state.deltas_after(before.through_seq + 2).unwrap();
-        assert_eq!(suffix.len(), 3);
-        assert!(suffix.windows(2).all(|pair| pair[0].seq + 1 == pair[1].seq));
-        let settled = state.snapshot();
-        let deltas = state.deltas_after(settled.through_seq - 1).unwrap();
-        assert_eq!(deltas.len(), 1);
-        assert_eq!(deltas[0].epoch, "epoch");
-        assert_eq!(deltas[0].seq, settled.through_seq);
-        assert_eq!(
-            deltas[0].scope_revision,
-            Some(settled.sessions["session"].revision)
-        );
+        assert_eq!(state.live_snapshot(), before);
     }
 
     #[test]
     fn definite_close_failure_restores_active_and_releases_operation_guard() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
             .start_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "close",
                 SessionOperationKind::Close,
                 "closing",
@@ -5710,7 +4329,6 @@ mod tests {
             .fail_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "close",
                 SessionOperationKind::Close,
                 json!({ "message": "refused" }),
@@ -5722,7 +4340,7 @@ mod tests {
         assert!(session.operation.is_none());
         assert!(!state.operation_in_use("close"));
         state
-            .start_prompt("epoch", "session", incarnation, "next", Vec::new())
+            .start_prompt("epoch", "session", "next", Vec::new())
             .unwrap();
     }
 
@@ -5734,24 +4352,16 @@ mod tests {
             (SessionOperationKind::SetConfig, true),
         ] {
             let mut state = state();
-            let incarnation = open(&mut state, "session");
+            open(&mut state, "session");
             let operation_id = format!("{kind:?}");
             state
-                .start_operation(
-                    "epoch",
-                    "session",
-                    incarnation,
-                    &operation_id,
-                    kind,
-                    "running",
-                )
+                .start_operation("epoch", "session", &operation_id, kind, "running")
                 .unwrap();
             if succeeds {
                 state
                     .complete_operation(
                         "epoch",
                         "session",
-                        incarnation,
                         &operation_id,
                         kind,
                         json!({ "ok": true }),
@@ -5762,7 +4372,6 @@ mod tests {
                     .fail_operation(
                         "epoch",
                         "session",
-                        incarnation,
                         &operation_id,
                         kind,
                         json!({ "message": "failed" }),
@@ -5775,67 +4384,16 @@ mod tests {
                 SessionLifecycle::Active
             );
             assert_eq!(
-                state.complete_operation(
-                    "epoch",
-                    "session",
-                    incarnation,
-                    &operation_id,
-                    kind,
-                    Value::Null,
-                ),
+                state.complete_operation("epoch", "session", &operation_id, kind, Value::Null,),
                 Err(RuntimeStateError::OperationMismatch),
             );
         }
     }
 
     #[test]
-    fn control_success_updates_value_and_retires_result_payload_atomically() {
-        let mut state = state();
-        let incarnation = open(&mut state, "session");
-        state
-            .start_operation(
-                "epoch",
-                "session",
-                incarnation,
-                "mode",
-                SessionOperationKind::SetMode,
-                "setting",
-            )
-            .unwrap();
-        let before = state.seq();
-
-        state
-            .complete_control_operation(
-                "epoch",
-                "session",
-                incarnation,
-                "mode",
-                SessionOperationKind::SetMode,
-                "current_mode_update",
-                json!({ "sessionUpdate": "current_mode_update", "currentModeId": "plan" }),
-                json!({ "ok": true }),
-            )
-            .unwrap();
-
-        assert_eq!(state.seq(), before + 1);
-        let session = state.session("session").unwrap();
-        assert!(session.operation.is_none());
-        assert_eq!(
-            session.control_state["current_mode_update"]["currentModeId"],
-            "plan",
-        );
-        assert!(!state.operation_in_use("mode"));
-        assert!(
-            !serde_json::to_string(&state.deltas_after(before).unwrap())
-                .unwrap()
-                .contains("\"ok\":true")
-        );
-    }
-
-    #[test]
     fn load_candidate_is_invisible_until_success_then_commits_atomically() {
         let mut state = state();
-        let incarnation = state
+        state
             .start_attachment(
                 "epoch",
                 "session",
@@ -5844,12 +4402,11 @@ mod tests {
                 SessionOperationKind::Load,
             )
             .unwrap();
-        let started_seq = state.seq();
+        let started_seq = state.live_snapshot();
         state
             .append_attachment_candidate(
                 "epoch",
                 "session",
-                incarnation,
                 json!({ "sessionUpdate": "agent_message_chunk", "content": "partial" }),
             )
             .unwrap();
@@ -5857,12 +4414,11 @@ mod tests {
             .append_attachment_candidate(
                 "epoch",
                 "session",
-                incarnation,
                 json!({ "sessionUpdate": "current_mode_update", "currentModeId": "plan" }),
             )
             .unwrap();
 
-        assert_eq!(state.seq(), started_seq);
+        assert_eq!(state.live_snapshot(), started_seq);
         let attaching = state.session("session").unwrap();
         assert_eq!(attaching.lifecycle, SessionLifecycle::Attaching);
         assert_eq!(state.live("session").unwrap().attachment_candidate.len(), 1);
@@ -5872,7 +4428,7 @@ mod tests {
                 .contains("partial")
         );
         assert!(
-            serde_json::to_value(state.snapshot())
+            serde_json::to_value(state.live_snapshot())
                 .unwrap()
                 .to_string()
                 .find("partial")
@@ -5883,19 +4439,18 @@ mod tests {
             .complete_attachment(
                 "epoch",
                 "session",
-                incarnation,
                 "load",
                 SessionOperationKind::Load,
                 json!({ "sessionId": "session" }),
             )
             .unwrap();
 
-        assert_eq!(state.seq(), started_seq + 1);
+        assert_ne!(state.live_snapshot(), started_seq);
         let loaded = state.session("session").unwrap();
         assert_eq!(loaded.lifecycle, SessionLifecycle::Active);
         assert!(loaded.operation.is_none());
         assert_eq!(
-            loaded.control_state["current_mode_update"]["currentModeId"],
+            loaded.controls.modes.as_ref().unwrap().current_mode_id,
             "plan"
         );
         assert!(!serde_json::to_string(&loaded).unwrap().contains("partial"));
@@ -5910,14 +4465,13 @@ mod tests {
             } else {
                 "resumed"
             };
-            let incarnation = state
+            state
                 .start_attachment("epoch", session_id, "/workspace", "attach", kind)
                 .unwrap();
             state
                 .append_attachment_candidate(
                     "epoch",
                     session_id,
-                    incarnation,
                     json!({ "sessionUpdate": "agent_message_chunk", "content": "history" }),
                 )
                 .unwrap();
@@ -5925,7 +4479,6 @@ mod tests {
                 .append_attachment_candidate(
                     "epoch",
                     session_id,
-                    incarnation,
                     json!({ "sessionUpdate": "current_mode_update", "currentModeId": "plan" }),
                 )
                 .unwrap();
@@ -5933,7 +4486,6 @@ mod tests {
                 .complete_attachment(
                     "epoch",
                     session_id,
-                    incarnation,
                     "attach",
                     kind,
                     json!({ "sessionId": session_id }),
@@ -5942,7 +4494,7 @@ mod tests {
 
             let session = state.session(session_id).unwrap();
             assert_eq!(
-                session.control_state["current_mode_update"]["currentModeId"],
+                session.controls.modes.as_ref().unwrap().current_mode_id,
                 "plan"
             );
             assert!(!serde_json::to_string(&session).unwrap().contains("history"));
@@ -5952,7 +4504,7 @@ mod tests {
     #[test]
     fn failed_load_discards_candidate_and_resume_never_claims_replayed_history() {
         let mut state = state();
-        let failed = state
+        state
             .start_attachment(
                 "epoch",
                 "failed",
@@ -5962,18 +4514,12 @@ mod tests {
             )
             .unwrap();
         state
-            .append_attachment_candidate(
-                "epoch",
-                "failed",
-                failed,
-                json!({ "content": "must disappear" }),
-            )
+            .append_attachment_candidate("epoch", "failed", json!({ "content": "must disappear" }))
             .unwrap();
         state
             .fail_attachment(
                 "epoch",
                 "failed",
-                failed,
                 "load-failed",
                 SessionOperationKind::Load,
                 json!({ "message": "not found" }),
@@ -5981,12 +4527,12 @@ mod tests {
             .unwrap();
         assert!(state.session("failed").is_none());
         assert!(
-            !serde_json::to_string(&state.snapshot())
+            !serde_json::to_string(&state.live_snapshot())
                 .unwrap()
                 .contains("must disappear")
         );
 
-        let resumed = state
+        state
             .start_attachment(
                 "epoch",
                 "resumed",
@@ -5999,7 +4545,6 @@ mod tests {
             .append_attachment_candidate(
                 "epoch",
                 "resumed",
-                resumed,
                 json!({ "content": "compatibility update" }),
             )
             .unwrap();
@@ -6007,7 +4552,6 @@ mod tests {
             .complete_attachment(
                 "epoch",
                 "resumed",
-                resumed,
                 "resume",
                 SessionOperationKind::Resume,
                 json!({ "sessionId": "resumed" }),
@@ -6023,7 +4567,7 @@ mod tests {
     #[test]
     fn failed_attachment_releases_every_pre_response_live_resource() {
         let mut state = state();
-        let incarnation = state
+        state
             .start_attachment(
                 "epoch",
                 "session",
@@ -6036,7 +4580,6 @@ mod tests {
             .upsert_permission(
                 "epoch",
                 "session",
-                incarnation,
                 "permission",
                 json!({ "question": "allow" }),
             )
@@ -6044,34 +4587,22 @@ mod tests {
         state
             .upsert_elicitation(
                 "epoch",
-                Some(("session", incarnation)),
+                Some("session"),
                 "elicitation",
                 json!({ "mode": "url" }),
             )
             .unwrap();
         state
-            .resolve_elicitation(
-                "epoch",
-                Some(("session", incarnation)),
-                "elicitation",
-                Some("url"),
-            )
+            .resolve_elicitation("epoch", Some("session"), "elicitation", Some("url"))
             .unwrap();
         state
-            .upsert_terminal(
-                "epoch",
-                "session",
-                incarnation,
-                "terminal",
-                json!({ "released": false }),
-            )
+            .upsert_terminal("epoch", "session", "terminal", json!({ "released": false }))
             .unwrap();
 
         state
             .fail_attachment(
                 "epoch",
                 "session",
-                incarnation,
                 "load",
                 SessionOperationKind::Load,
                 json!({ "message": "failed" }),
@@ -6084,12 +4615,10 @@ mod tests {
             vec![
                 RuntimeEffect::CancelPermissionResponder {
                     session_id: "session".to_string(),
-                    incarnation: incarnation,
                     interaction_id: "permission".to_string(),
                 },
                 RuntimeEffect::AbortUrlFlow {
                     session_id: Some("session".to_string()),
-                    incarnation: Some(incarnation),
                     elicitation_id: "url".to_string(),
                     registration_id: "elicitation".to_string(),
                 },
@@ -6104,44 +4633,33 @@ mod tests {
     #[test]
     fn accepted_url_elicitation_outlives_turn_and_has_a_monotonic_terminal_state() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .start_prompt("epoch", "session", incarnation, "prompt", Vec::new())
+            .start_prompt("epoch", "session", "prompt", Vec::new())
             .unwrap();
         state
             .upsert_elicitation(
                 "epoch",
-                Some(("session", incarnation)),
+                Some("session"),
                 "request-id",
                 json!({ "mode": "url", "elicitationId": "url-id" }),
             )
             .unwrap();
         state
-            .resolve_elicitation(
-                "epoch",
-                Some(("session", incarnation)),
-                "request-id",
-                Some("url-id"),
-            )
+            .resolve_elicitation("epoch", Some("session"), "request-id", Some("url-id"))
             .unwrap();
-        let resolved_seq = state.seq();
+        let resolved_seq = state.live_snapshot();
         assert_eq!(
             state
-                .resolve_elicitation(
-                    "epoch",
-                    Some(("session", incarnation)),
-                    "request-id",
-                    Some("url-id"),
-                )
+                .resolve_elicitation("epoch", Some("session"), "request-id", Some("url-id"),)
                 .unwrap(),
             InteractionResolution::AlreadyResolved,
         );
-        assert_eq!(state.seq(), resolved_seq);
+        assert_eq!(state.live_snapshot(), resolved_seq);
         state
             .complete_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 "prompt",
                 json!({ "stopReason": "end_turn" }),
             )
@@ -6153,28 +4671,29 @@ mod tests {
         );
         assert_eq!(
             state
-                .settle_url_flow(
-                    "epoch",
-                    Some(("session", incarnation)),
-                    "url-id",
-                    UrlFlowStatus::Completed,
-                )
+                .settle_url_flow("epoch", Some("session"), "url-id", UrlFlowStatus::Completed,)
                 .unwrap(),
             UrlFlowResolution::Applied,
         );
-        let completed_seq = state.seq();
+        // A completed flow stays, completed, until it is dismissed.
+        assert_eq!(
+            state.session("session").unwrap().url_flows["url-id"].status,
+            UrlFlowStatus::Completed,
+        );
+        let completed_seq = state.live_snapshot();
         assert_eq!(
             state
-                .settle_url_flow(
-                    "epoch",
-                    Some(("session", incarnation)),
-                    "url-id",
-                    UrlFlowStatus::Cancelled,
-                )
+                .settle_url_flow("epoch", Some("session"), "url-id", UrlFlowStatus::Completed,)
                 .unwrap(),
             UrlFlowResolution::AlreadyTerminal,
         );
-        assert_eq!(state.seq(), completed_seq);
+        assert_eq!(state.live_snapshot(), completed_seq);
+        assert_eq!(
+            state
+                .settle_url_flow("epoch", Some("session"), "url-id", UrlFlowStatus::Cancelled,)
+                .unwrap(),
+            UrlFlowResolution::Applied,
+        );
         assert!(
             !state
                 .session("session")
@@ -6187,14 +4706,14 @@ mod tests {
     #[test]
     fn request_scoped_elicitation_is_connection_state_not_session_state() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
             .upsert_elicitation("epoch", None, "request-scope", json!({ "mode": "form" }))
             .unwrap();
 
         assert!(
             state
-                .snapshot()
+                .live_snapshot()
                 .request_elicitations
                 .contains_key("request-scope")
         );
@@ -6202,126 +4721,36 @@ mod tests {
             .start_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "close",
                 SessionOperationKind::Close,
                 "closing",
             )
             .unwrap();
-        state
-            .close_session("epoch", "session", incarnation, "close")
-            .unwrap();
+        state.close_session("epoch", "session", "close").unwrap();
         assert!(
             state
-                .snapshot()
+                .live_snapshot()
                 .request_elicitations
                 .contains_key("request-scope")
         );
     }
 
     #[test]
-    fn elicitation_response_is_transactional_for_session_and_request_scopes() {
-        let mut state = state();
-        let incarnation = open(&mut state, "session");
-        let session_response = "session-form-response".to_string();
-        state
-            .upsert_elicitation(
-                "epoch",
-                Some(("session", incarnation)),
-                "session-form",
-                json!({ "mode": "form" }),
-            )
-            .unwrap();
-        assert_eq!(
-            state
-                .begin_elicitation_response(
-                    "epoch",
-                    Some(("session", incarnation)),
-                    "session-form",
-                    &session_response,
-                )
-                .unwrap(),
-            InteractionResponseStart::Applied,
-        );
-        assert_eq!(
-            state
-                .begin_elicitation_response(
-                    "epoch",
-                    Some(("session", incarnation)),
-                    "session-form",
-                    &session_response,
-                )
-                .unwrap(),
-            InteractionResponseStart::Duplicate,
-        );
-        assert_eq!(
-            state.begin_elicitation_response(
-                "epoch",
-                Some(("session", incarnation)),
-                "session-form",
-                "response-2",
-            ),
-            Err(RuntimeStateError::InteractionCollision),
-        );
-        assert_eq!(
-            state.complete_elicitation_response(
-                "epoch",
-                Some(("session", incarnation)),
-                "session-form",
-                "stale-response",
-                None,
-            ),
-            Err(RuntimeStateError::OperationMismatch),
-        );
-        state
-            .complete_elicitation_response(
-                "epoch",
-                Some(("session", incarnation)),
-                "session-form",
-                &session_response,
-                Some("url-flow"),
-            )
-            .unwrap();
-        let session = state.session("session").unwrap();
-        assert!(!session.elicitations.contains_key("session-form"));
-        assert_eq!(session.url_flows["url-flow"].status, UrlFlowStatus::Waiting);
-        assert!(!state.operation_in_use(&session_response));
-
-        state
-            .upsert_elicitation("epoch", None, "request-form", json!({ "mode": "form" }))
-            .unwrap();
-        let request_response = "request-form-response".to_string();
-        state
-            .begin_elicitation_response("epoch", None, "request-form", &request_response)
-            .unwrap();
-        assert_eq!(
-            state.snapshot().request_elicitations["request-form"]
-                .responding_operation_id
-                .as_deref(),
-            Some(request_response.as_str()),
-        );
-        state
-            .complete_elicitation_response("epoch", None, "request-form", &request_response, None)
-            .unwrap();
-        assert!(
-            !state
-                .snapshot()
-                .request_elicitations
-                .contains_key("request-form")
-        );
-        assert!(!state.operation_in_use(&request_response));
-    }
-
-    #[test]
     fn same_session_reload_success_does_not_create_a_second_business_session() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
+        state
+            .resources_mut("session")
+            .unwrap()
+            .control_requests
+            .insert("old-control".into());
+        let old_options = json!([{
+            "type": "boolean", "id": "old-only", "name": "Old", "currentValue": false,
+        }]);
         state
             .update_control_state(
                 "epoch",
                 "session",
-                incarnation,
-                "current_mode_update",
                 json!({ "sessionUpdate": "current_mode_update", "currentModeId": "old" }),
             )
             .unwrap();
@@ -6329,9 +4758,7 @@ mod tests {
             .update_control_state(
                 "epoch",
                 "session",
-                incarnation,
-                "config_option_update",
-                json!({ "sessionUpdate": "config_option_update", "configId": "old-only" }),
+                json!({ "sessionUpdate": "config_option_update", "configOptions": old_options.clone() }),
             )
             .unwrap();
         let operation_id = "reload-intent".to_string();
@@ -6340,7 +4767,6 @@ mod tests {
             .start_reload(
                 "epoch",
                 "session",
-                incarnation,
                 &operation_id,
                 SessionOperationKind::Load,
             )
@@ -6349,7 +4775,6 @@ mod tests {
             .append_attachment_candidate(
                 "epoch",
                 "session",
-                incarnation,
                 json!({
                     "sessionUpdate": "agent_message_chunk",
                     "content": "replacement-history-must-not-be-retained"
@@ -6360,26 +4785,26 @@ mod tests {
             .append_attachment_candidate(
                 "epoch",
                 "session",
-                incarnation,
                 json!({ "sessionUpdate": "current_mode_update", "currentModeId": "new" }),
             )
             .unwrap();
 
         let staging = state.session("session").unwrap();
-        assert_eq!(staging.incarnation, incarnation);
-        assert_eq!(staging.session, json!({ "sessionId": "session" }));
         assert_eq!(
-            staging.control_state["current_mode_update"]["currentModeId"],
+            staging.controls.modes.as_ref().unwrap().current_mode_id,
             "old"
         );
+        assert_eq!(
+            Value::from(staging.controls.config_options.clone()),
+            old_options
+        );
         assert_eq!(state.live("session").unwrap().attachment_candidate.len(), 1);
-        let before_complete = state.seq();
+        let before_complete = state.live_snapshot();
 
         state
             .complete_reload(
                 "epoch",
                 "session",
-                incarnation,
                 &operation_id,
                 json!({
                     "modes": {
@@ -6393,18 +4818,16 @@ mod tests {
 
         let reloaded = state.session("session").unwrap();
         assert_eq!(state.sessions.len(), 1);
-        assert_eq!(reloaded.incarnation, incarnation);
-        assert_eq!(reloaded.session["modes"]["currentModeId"], "new");
         assert!(
             !serde_json::to_string(&reloaded)
                 .unwrap()
                 .contains("must-not-survive-reload")
         );
         assert_eq!(
-            reloaded.control_state["current_mode_update"]["currentModeId"],
+            reloaded.controls.modes.as_ref().unwrap().current_mode_id,
             "new"
         );
-        assert!(!reloaded.control_state.contains_key("config_option_update"));
+        assert_eq!(reloaded.controls.config_options, None);
         assert!(reloaded.operation.is_none());
         assert!(
             state
@@ -6413,11 +4836,18 @@ mod tests {
                 .attachment_candidate
                 .is_empty()
         );
-        assert_eq!(state.live("session").unwrap().attachment_candidate_bytes, 0);
         assert!(!state.operation_in_use(&operation_id));
-        assert_eq!(state.seq(), before_complete + 1);
         assert!(
-            !serde_json::to_string(&state.snapshot())
+            state
+                .resources("session")
+                .unwrap()
+                .control_requests
+                .is_empty(),
+            "a successful reload invalidates control acknowledgements from the old installation"
+        );
+        assert_ne!(state.live_snapshot(), before_complete);
+        assert!(
+            !serde_json::to_string(&state.live_snapshot())
                 .unwrap()
                 .contains("replacement-history-must-not-be-retained")
         );
@@ -6432,67 +4862,58 @@ mod tests {
             json!({ "sessionUpdate": "usage_update", "used": 3, "size": 100, "cost": null }),
         ];
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         for update in &updates {
             state
-                .update_control_state(
-                    "epoch",
-                    "session",
-                    incarnation,
-                    update["sessionUpdate"].as_str().unwrap(),
-                    update.clone(),
-                )
+                .update_control_state("epoch", "session", update.clone())
                 .unwrap();
         }
-        let controls = &state.session("session").unwrap().control_state;
-        assert_eq!(controls["session_info_update"]["title"], "Keep");
-        assert_eq!(controls["session_info_update"]["updatedAt"], "after");
-        assert_eq!(controls["usage_update"]["cost"]["amount"], 2);
-        assert_eq!(&extract_control_state(updates), controls);
+        let controls = &state.session("session").unwrap().controls;
+        assert_eq!(controls.info.title.as_deref(), Some("Keep"));
+        assert_eq!(controls.info.updated_at.as_deref(), Some("after"));
+        let usage = controls.usage.as_ref().unwrap();
+        assert_eq!(
+            (usage.used, usage.cost.as_ref().unwrap()["amount"].clone()),
+            (3, json!(2))
+        );
+        assert_eq!(&settle_controls(updates, &json!({})), controls);
         state
             .update_control_state(
                 "epoch",
                 "session",
-                incarnation,
-                "session_info_update",
                 json!({ "sessionUpdate": "session_info_update", "title": null }),
             )
             .unwrap();
-        let controls = &state.session("session").unwrap().control_state;
-        assert_eq!(controls["session_info_update"]["title"], Value::Null);
-        assert_eq!(controls["session_info_update"]["updatedAt"], "after");
+        let controls = &state.session("session").unwrap().controls;
+        assert_eq!(controls.info.title, None);
+        assert_eq!(controls.info.updated_at.as_deref(), Some("after"));
     }
 
     #[test]
     fn same_session_reload_error_remains_actionable_and_does_not_loop() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
+        state
+            .resources_mut("session")
+            .unwrap()
+            .control_requests
+            .insert("old-control".into());
         state
             .update_control_state(
                 "epoch",
                 "session",
-                incarnation,
-                "current_mode_update",
                 json!({ "sessionUpdate": "current_mode_update", "currentModeId": "old" }),
             )
             .unwrap();
-        let old_session = state.session("session").unwrap().session.clone();
-        let old_controls = state.session("session").unwrap().control_state.clone();
+        let old_controls = state.session("session").unwrap().controls.clone();
 
         state
-            .start_reload(
-                "epoch",
-                "session",
-                incarnation,
-                "reload",
-                SessionOperationKind::Load,
-            )
+            .start_reload("epoch", "session", "reload", SessionOperationKind::Load)
             .unwrap();
         state
             .append_attachment_candidate(
                 "epoch",
                 "session",
-                incarnation,
                 json!({ "sessionUpdate": "current_mode_update", "currentModeId": "partial" }),
             )
             .unwrap();
@@ -6500,17 +4921,14 @@ mod tests {
             .fail_reload(
                 "epoch",
                 "session",
-                incarnation,
                 "reload",
                 json!({ "message": "load rejected" }),
             )
             .unwrap();
 
         let session = state.session("session").unwrap();
-        assert_eq!(session.incarnation, incarnation);
         assert_eq!(session.lifecycle, SessionLifecycle::Active);
-        assert_eq!(session.session, old_session);
-        assert_eq!(session.control_state, old_controls);
+        assert_eq!(session.controls, old_controls);
         assert!(session.operation.is_none());
         assert!(
             state
@@ -6519,83 +4937,65 @@ mod tests {
                 .attachment_candidate
                 .is_empty()
         );
-        assert_eq!(state.live("session").unwrap().attachment_candidate_bytes, 0);
         assert!(!state.operation_in_use("reload"));
         assert!(
-            !serde_json::to_string(&state.journal.deltas)
+            state
+                .resources("session")
+                .unwrap()
+                .control_requests
+                .contains("old-control"),
+            "a failed reload preserves the original installation's pending controls"
+        );
+        assert!(
+            !serde_json::to_string(&state.live_snapshot())
                 .unwrap()
                 .contains("load rejected")
         );
         state
-            .start_prompt("epoch", "session", incarnation, "next-turn", Vec::new())
+            .start_prompt("epoch", "session", "next-turn", Vec::new())
             .unwrap();
     }
 
     #[test]
     fn same_session_reload_rejects_wrong_kind_busy_collision_and_epoch() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
-        let other = open(&mut state, "other");
-        let unchanged = state.snapshot();
+        open(&mut state, "session");
+        open(&mut state, "other");
+        let unchanged = state.live_snapshot();
 
         assert_eq!(
-            state.start_reload(
-                "old-epoch",
-                "session",
-                incarnation,
-                "reload",
-                SessionOperationKind::Load,
-            ),
+            state.start_reload("old-epoch", "session", "reload", SessionOperationKind::Load,),
             Err(RuntimeStateError::EpochMismatch)
         );
-        assert_eq!(state.snapshot(), unchanged);
+        assert_eq!(state.live_snapshot(), unchanged);
         assert_eq!(
-            state.start_reload(
-                "epoch",
-                "session",
-                incarnation,
-                "reload",
-                SessionOperationKind::Resume,
-            ),
+            state.start_reload("epoch", "session", "reload", SessionOperationKind::Fork,),
             Err(RuntimeStateError::OperationMismatch)
         );
 
         state
-            .start_prompt("epoch", "other", other, "collision", Vec::new())
+            .start_prompt("epoch", "other", "collision", Vec::new())
             .unwrap();
         assert_eq!(
-            state.start_reload(
-                "epoch",
-                "session",
-                incarnation,
-                "collision",
-                SessionOperationKind::Load,
-            ),
+            state.start_reload("epoch", "session", "collision", SessionOperationKind::Load,),
             Err(RuntimeStateError::OperationCollision)
         );
         state
-            .start_prompt("epoch", "session", incarnation, "active", Vec::new())
+            .start_prompt("epoch", "session", "active", Vec::new())
             .unwrap();
         assert_eq!(
-            state.start_reload(
-                "epoch",
-                "session",
-                incarnation,
-                "busy",
-                SessionOperationKind::Load,
-            ),
+            state.start_reload("epoch", "session", "busy", SessionOperationKind::Load,),
             Err(RuntimeStateError::BusySession)
         );
     }
 
     #[test]
     fn same_session_reload_requires_no_operation_interaction_or_live_resource() {
-        fn assert_reload_busy(state: &mut RuntimeState, session_id: &str, incarnation: u64) {
+        fn assert_reload_busy(state: &mut RuntimeState, session_id: &str) {
             assert_eq!(
                 state.start_reload(
                     "epoch",
                     session_id,
-                    incarnation,
                     format!("reload-{session_id}"),
                     SessionOperationKind::Load,
                 ),
@@ -6605,74 +5005,66 @@ mod tests {
 
         let mut state = state();
 
-        let operation = open(&mut state, "operation");
+        open(&mut state, "operation");
         state
             .start_operation(
                 "epoch",
                 "operation",
-                operation,
                 "mode",
                 SessionOperationKind::SetMode,
                 "setting",
             )
             .unwrap();
-        assert_reload_busy(&mut state, "operation", operation);
+        assert_reload_busy(&mut state, "operation");
 
-        let permission = open(&mut state, "permission");
+        open(&mut state, "permission");
         state
             .upsert_permission(
                 "epoch",
                 "permission",
-                permission,
                 "permission",
                 json!({ "question": "allow" }),
             )
             .unwrap();
-        assert_reload_busy(&mut state, "permission", permission);
+        assert_reload_busy(&mut state, "permission");
 
-        let elicitation = open(&mut state, "elicitation");
+        open(&mut state, "elicitation");
         state
             .upsert_elicitation(
                 "epoch",
-                Some(("elicitation", elicitation)),
+                Some("elicitation"),
                 "elicitation",
                 json!({ "mode": "form" }),
             )
             .unwrap();
-        assert_reload_busy(&mut state, "elicitation", elicitation);
+        assert_reload_busy(&mut state, "elicitation");
 
-        let url = open(&mut state, "url");
+        open(&mut state, "url");
         state
-            .upsert_elicitation(
-                "epoch",
-                Some(("url", url)),
-                "url-form",
-                json!({ "mode": "url" }),
-            )
+            .upsert_elicitation("epoch", Some("url"), "url-form", json!({ "mode": "url" }))
             .unwrap();
         state
-            .resolve_elicitation("epoch", Some(("url", url)), "url-form", Some("url-flow"))
+            .resolve_elicitation("epoch", Some("url"), "url-form", Some("url-flow"))
             .unwrap();
-        assert_reload_busy(&mut state, "url", url);
+        assert_reload_busy(&mut state, "url");
 
-        let terminal = open(&mut state, "terminal");
+        open(&mut state, "terminal");
         state
             .upsert_terminal(
                 "epoch",
                 "terminal",
-                terminal,
                 "terminal",
                 json!({ "released": false }),
             )
             .unwrap();
-        assert_reload_busy(&mut state, "terminal", terminal);
+        assert_reload_busy(&mut state, "terminal");
     }
 
     #[test]
     fn completed_url_identifiers_can_be_reused_in_session_and_request_scopes() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
-        for scope in [Some(("session", incarnation)), None] {
+        open(&mut state, "session");
+        for scope in [Some("session"), None] {
             for index in 0..2 {
                 let interaction = format!("{scope:?}-{index}");
                 state
@@ -6695,8 +5087,8 @@ mod tests {
     fn url_registration_fences_reuse_without_exposing_internal_identity() {
         for request_scoped in [false, true] {
             let mut state = state();
-            let incarnation = open(&mut state, "session");
-            let scope = (!request_scoped).then_some(("session", incarnation));
+            open(&mut state, "session");
+            let scope = (!request_scoped).then_some("session");
             for interaction in ["old-registration", "new-registration"] {
                 state
                     .upsert_elicitation("epoch", scope, interaction, json!({ "mode": "url" }))
@@ -6719,7 +5111,7 @@ mod tests {
                     );
                 }
             }
-            let seq = state.seq();
+            let seq = state.live_snapshot();
             assert_eq!(
                 state
                     .settle_url_registration(
@@ -6732,7 +5124,7 @@ mod tests {
                     .unwrap(),
                 UrlFlowResolution::StaleRegistration
             );
-            assert_eq!(state.seq(), seq);
+            assert_eq!(state.live_snapshot(), seq);
             let flow = if request_scoped {
                 state.request_url_flows["reusable-url"].clone()
             } else {
@@ -6761,29 +5153,30 @@ mod tests {
     }
 
     #[test]
-    fn settled_url_flows_are_removed_from_live_state_but_remain_idempotent() {
+    fn a_url_flow_stays_when_completed_and_a_dismissed_one_stays_settled() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
-            .upsert_elicitation(
-                "epoch",
-                Some(("session", incarnation)),
-                "form",
-                json!({ "mode": "url" }),
-            )
+            .upsert_elicitation("epoch", Some("session"), "form", json!({ "mode": "url" }))
             .unwrap();
         state
-            .resolve_elicitation("epoch", Some(("session", incarnation)), "form", Some("url"))
+            .resolve_elicitation("epoch", Some("session"), "form", Some("url"))
             .unwrap();
 
         assert_eq!(
             state
-                .settle_url_flow(
-                    "epoch",
-                    Some(("session", incarnation)),
-                    "url",
-                    UrlFlowStatus::Completed,
-                )
+                .settle_url_flow("epoch", Some("session"), "url", UrlFlowStatus::Completed,)
+                .unwrap(),
+            UrlFlowResolution::Applied
+        );
+        assert_eq!(
+            state.session("session").unwrap().url_flows["url"].status,
+            UrlFlowStatus::Completed
+        );
+        // Dismissing a finished flow removes it.
+        assert_eq!(
+            state
+                .settle_url_flow("epoch", Some("session"), "url", UrlFlowStatus::Cancelled,)
                 .unwrap(),
             UrlFlowResolution::Applied
         );
@@ -6794,20 +5187,8 @@ mod tests {
                 .url_flows
                 .contains_key("url")
         );
-        let settled_seq = state.seq();
-        assert_eq!(
-            state
-                .settle_url_flow(
-                    "epoch",
-                    Some(("session", incarnation)),
-                    "url",
-                    UrlFlowStatus::Cancelled,
-                )
-                .unwrap(),
-            UrlFlowResolution::AlreadyTerminal
-        );
-        assert_eq!(state.seq(), settled_seq);
 
+        // A waiting flow dismissed is settled: a late completion changes nothing.
         state
             .upsert_elicitation("epoch", None, "request-form", json!({ "mode": "url" }))
             .unwrap();
@@ -6821,25 +5202,24 @@ mod tests {
             UrlFlowResolution::Applied
         );
         assert!(!state.request_url_flows.contains_key("request-url"));
-        let request_settled_seq = state.seq();
+        let request_settled_seq = state.live_snapshot();
         assert_eq!(
             state
                 .settle_url_flow("epoch", None, "request-url", UrlFlowStatus::Completed)
                 .unwrap(),
             UrlFlowResolution::AlreadyTerminal
         );
-        assert_eq!(state.seq(), request_settled_seq);
+        assert_eq!(state.live_snapshot(), request_settled_seq);
     }
 
     #[test]
     fn released_terminal_is_not_retained_or_resurrected() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
             .upsert_terminal(
                 "epoch",
                 "session",
-                incarnation,
                 "terminal",
                 json!({ "output": "running", "released": false }),
             )
@@ -6848,7 +5228,6 @@ mod tests {
             .upsert_terminal(
                 "epoch",
                 "session",
-                incarnation,
                 "terminal",
                 json!({ "output": "released-output", "released": true }),
             )
@@ -6862,38 +5241,35 @@ mod tests {
                 .contains_key("terminal")
         );
         assert!(
-            !serde_json::to_string(&state.snapshot())
+            !serde_json::to_string(&state.live_snapshot())
                 .unwrap()
                 .contains("released-output")
         );
-        let released_seq = state.seq();
+        let released_seq = state.live_snapshot();
         assert_eq!(
             state
                 .upsert_terminal(
                     "epoch",
                     "session",
-                    incarnation,
                     "terminal",
                     json!({ "output": "late", "released": false }),
                 )
                 .unwrap(),
             TerminalUpsert::Stale
         );
-        assert_eq!(state.seq(), released_seq);
+        assert_eq!(state.live_snapshot(), released_seq);
     }
 
     #[test]
-    fn terminal_deltas_are_linear_and_reassemble_split_utf8_before_exit() {
+    fn terminal_output_reassembles_split_utf8_before_exit() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
-        let start = state.seq();
+        open(&mut state, "session");
         let bytes = "中😀tail".as_bytes();
         for (index, byte) in bytes.iter().enumerate() {
             state
                 .upsert_terminal(
                     "epoch",
                     "session",
-                    incarnation,
                     "terminal",
                     json!({
                         "sessionId": "session", "terminalId": "terminal",
@@ -6919,29 +5295,11 @@ mod tests {
                 .unwrap(),
             bytes
         );
-        let deltas = state.deltas_after(start).unwrap();
-        assert_eq!(deltas.len(), bytes.len());
-        assert_eq!(
-            deltas
-                .iter()
-                .map(|delta| {
-                    let RuntimeChange::TerminalUpdated { terminal, .. } = &delta.change else {
-                        panic!("output must not republish a whole runtime session");
-                    };
-                    BASE64_STANDARD
-                        .decode(terminal["outputBytes"].as_str().unwrap())
-                        .unwrap()
-                        .len()
-                })
-                .sum::<usize>(),
-            bytes.len()
-        );
 
         state
             .upsert_terminal(
                 "epoch",
                 "session",
-                incarnation,
                 "terminal",
                 json!({
                     "output": "!", "outputBytes": BASE64_STANDARD.encode(b"!"),
@@ -6958,12 +5316,11 @@ mod tests {
     #[test]
     fn authoritative_load_replaces_controls_without_retiring_live_resources() {
         let mut state = state();
-        let incarnation = open(&mut state, "session");
+        open(&mut state, "session");
         state
             .upsert_terminal(
                 "epoch",
                 "session",
-                incarnation,
                 "terminal",
                 json!({ "output": "running", "released": false }),
             )
@@ -6972,7 +5329,6 @@ mod tests {
             .synchronize_loaded_session(
                 "epoch",
                 "session",
-                incarnation,
                 json!({ "modes": { "currentModeId": "plan" } }),
                 vec![json!({
                     "sessionUpdate": "available_commands_update",
@@ -6982,10 +5338,13 @@ mod tests {
             .unwrap();
 
         let session = state.session("session").unwrap();
-        assert!(
-            session
-                .control_state
-                .contains_key("available_commands_update")
+        assert_eq!(
+            session.controls.commands,
+            vec![json!({ "name": "inspect" })]
+        );
+        assert_eq!(
+            session.controls.modes.as_ref().unwrap().current_mode_id,
+            "plan"
         );
         assert!(session.terminals.contains_key("terminal"));
     }

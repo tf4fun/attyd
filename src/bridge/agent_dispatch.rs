@@ -14,18 +14,19 @@ use agent_client_protocol::{
 
 #[derive(Clone)]
 pub(super) struct AgentContext {
-    pub(super) state: Arc<Mutex<BridgeState>>,
+    pub(super) state: Arc<BridgeLock>,
     pub(super) sink: EventSink,
     pub(super) terminals: Option<TerminalManager>,
     pub(super) filesystem: Option<Arc<WorkspaceFileSystem>>,
     pub(super) mcp: McpManager,
     pub(super) ingress: IngressSender,
-    // Captured by the coordinator before queueing; never recapture a replacement
-    // incarnation merely because an external operation completed late.
+    // Captured by the coordinator before queueing.
     pub(super) owner: Option<SessionResourceOwner>,
     pub(super) dispatch_owner: RequestOwner,
     pub(super) url_registration: Option<UrlRegistration>,
     pub(super) request_lease: Option<InboundRequestLease>,
+    /// See `CapturedRoute::request_scope`.
+    pub(super) request_scope: Option<OpScope>,
 }
 
 impl AgentContext {
@@ -38,7 +39,7 @@ impl AgentContext {
             .as_ref()
             .filter(|owner| owner.session_id == session_id)
             .filter(|owner| state.sessions.owns_resources(owner))
-            .filter(|owner| live_session_incarnation(state, session_id) == Some(owner.incarnation))
+            .filter(|_| state.sessions.resource_session(session_id).is_some())
             .cloned()
             .ok_or_else(|| {
                 Error::invalid_params().data(format!(
@@ -62,11 +63,7 @@ impl AgentContext {
                 .data("filesystem methods are unavailable for remote transports")
         })?;
         let owner = self.require_owner(&*self.state.lock().await, session_id)?;
-        let (incarnation, workspace) =
-            require_session_workspace(session_id, &self.state, filesystem).await?;
-        if incarnation != owner.incarnation {
-            return Err(Error::request_cancelled().data("session workspace owner changed"));
-        }
+        let workspace = require_session_workspace(session_id, &self.state, filesystem).await?;
         Ok((owner, workspace))
     }
 }
@@ -263,9 +260,7 @@ async fn session_update(
         let session_id = notification.session_id.0.as_ref();
         if context.owner.is_some() {
             context.require_owner(&state, session_id)?;
-        } else if context.dispatch_owner.session_id.is_some()
-            || live_session_incarnation(&state, session_id).is_some()
-        {
+        } else if context.dispatch_owner.session_id.is_some() || live_session(&state, session_id) {
             // An unknown-ID creation event may use the global staging lane. It
             // may not silently become an update for an already replaced owner.
             return Err(Error::invalid_params().data("session update has no captured owner"));
@@ -334,21 +329,9 @@ async fn cancel_permission(
         if interaction_owner_is_live(&state, owner) {
             state
                 .sessions
-                .resolve_permission(
-                    &owner.epoch,
-                    &owner.session_id,
-                    owner.incarnation,
-                    permission_id,
-                )
+                .resolve_permission(&owner.epoch, &owner.session_id, permission_id)
                 .map_err(runtime_state_error)?;
-            let delta = advance_session_delta(
-                &mut state,
-                &owner.session_id,
-                owner.incarnation,
-                json!({ "kind": "interaction_remove", "interactionId": permission_id }),
-            )?;
-            flush_runtime(&mut state, &context.sink);
-            context.sink.send(delta);
+            refresh_observer_timers(&mut state);
         }
         drop(state);
         drop(pending);
@@ -376,16 +359,13 @@ async fn permission(
     let registered = {
         let mut state = context.state.lock().await;
         context.require_owner(&state, &session_id)?;
-        validate_terminal_references(&state, &session_id, owner.incarnation, tool_call)?;
-        let option_ids = validate_permission_request(
-            ensure_session_validation(&mut state, &session_id, owner.incarnation)?,
-            &request,
-        )
-        .map_err(semantic_error)?;
+        validate_terminal_references(&state, &session_id, tool_call)?;
+        validate_permission_request(ensure_session_validation(&mut state, &session_id)?, &request)
+            .map_err(semantic_error)?;
         {
             if state
                 .sessions
-                .resources(&session_id, owner.incarnation)
+                .resources(&session_id)
                 .map_err(mirror_error)?
                 .permissions
                 .values()
@@ -397,10 +377,12 @@ async fn permission(
             }
             state
                 .sessions
+                .bind_interaction(&permission_id, OpScope::Session(session_id.clone()));
+            state
+                .sessions
                 .upsert_permission(
                     &owner.epoch,
                     &session_id,
-                    owner.incarnation,
                     permission_id.clone(),
                     request_value.clone(),
                 )
@@ -412,23 +394,14 @@ async fn permission(
                     permission_id.clone(),
                     PermissionResponder {
                         tool_call_id,
-                        option_ids,
                         sender,
                     },
                 )
                 .map_err(mirror_error)?;
-            let delta = advance_session_delta(
-                &mut state,
-                &session_id,
-                owner.incarnation,
-                json!({
-                    "kind": "interaction_upsert", "interaction": {
-                        "interactionId": permission_id, "type": "permission", "request": request_value,
-                    },
-                }),
-            )?;
-            flush_runtime(&mut state, &context.sink);
-            context.sink.send(delta);
+            // Its tool call is an entry while the permission waits.
+            let _ = super::session_mirror(&mut state)
+                .reduce_permission_tool_call(&session_id, tool_call);
+            refresh_observer_timers(&mut state);
             true
         }
     };
@@ -470,25 +443,12 @@ async fn cancel_elicitation(
                 .sessions
                 .resolve_elicitation(
                     &epoch,
-                    owner.map(|owner| (owner.session_id.as_str(), owner.incarnation)),
+                    owner.map(|owner| owner.session_id.as_str()),
                     elicitation_id,
                     None,
                 )
                 .map_err(runtime_state_error)?;
-            let delta = owner
-                .map(|owner| {
-                    advance_session_delta(
-                        &mut state,
-                        &owner.session_id,
-                        owner.incarnation,
-                        json!({ "kind": "interaction_remove", "interactionId": elicitation_id }),
-                    )
-                })
-                .transpose()?;
-            flush_runtime(&mut state, &context.sink);
-            if let Some(delta) = delta {
-                context.sink.send(delta);
-            }
+            refresh_observer_timers(&mut state);
         }
         drop(state);
         drop(pending);
@@ -516,6 +476,12 @@ async fn elicitation(
         ElicitationScope::Request(_) => None,
         _ => None,
     };
+    // An elicitation names a session or an outstanding request of the bridge: a `requestId`
+    // that is null, or that names none, is refused and never becomes an interaction (Q6).
+    if session_id.is_none() && context.request_scope.is_none() {
+        return Err(Error::invalid_params()
+            .data("an elicitation names a session or an outstanding request of the bridge"));
+    }
     let (sender, receiver) = oneshot::channel();
     let (registered, owner) = {
         let mut state = context.state.lock().await;
@@ -538,20 +504,33 @@ async fn elicitation(
                 }
             }
             let epoch = state.sessions.epoch().to_owned();
+            // Joined before it is pending, so no scope settles without it: a
+            // session's to the session, a request-scoped one to the scope of
+            // the request it names, and one naming none to global.
+            let scope = match &owner {
+                Some(owner) => OpScope::Session(owner.session_id.clone()),
+                None => context.request_scope.clone().unwrap_or(OpScope::Global),
+            };
+            match &owner {
+                Some(_) => state.sessions.bind_interaction(&elicitation_id, scope),
+                // A request-scoped one ends with the response of the request it names.
+                None => state.sessions.bind_interaction_to_parent(
+                    &elicitation_id,
+                    scope,
+                    crate::protocol::registry::request_key(&request_value["requestId"]),
+                ),
+            }
             state
                 .sessions
                 .upsert_elicitation(
                     &epoch,
-                    owner
-                        .as_ref()
-                        .map(|owner| (owner.session_id.as_str(), owner.incarnation)),
+                    owner.as_ref().map(|owner| owner.session_id.as_str()),
                     elicitation_id.clone(),
                     request_value.clone(),
                 )
                 .map_err(runtime_state_error)?;
             let pending = ElicitationResponder {
                 url_elicitation_id,
-                request: request_value.clone(),
                 sender,
             };
             if let Some(owner) = &owner {
@@ -564,16 +543,7 @@ async fn elicitation(
                     .request_elicitations
                     .insert(elicitation_id.clone(), pending);
             }
-            let delta = owner.as_ref().map(|owner| advance_session_delta(
-                &mut state, &owner.session_id, owner.incarnation,
-                json!({ "kind": "interaction_upsert", "interaction": {
-                    "interactionId": elicitation_id, "type": "elicitation", "request": request_value,
-                }}),
-            )).transpose()?;
-            flush_runtime(&mut state, &context.sink);
-            if let Some(delta) = delta {
-                context.sink.send(delta);
-            }
+            refresh_observer_timers(&mut state);
             (true, owner)
         }
     };
@@ -628,7 +598,7 @@ async fn complete_elicitation(
             registration
                 .owner
                 .as_ref()
-                .map(|owner| (owner.session_id.as_str(), owner.incarnation)),
+                .map(|owner| owner.session_id.as_str()),
             &elicitation_id,
             &registration.registration_id,
             UrlFlowStatus::Completed,
@@ -638,7 +608,7 @@ async fn complete_elicitation(
         return Err(Error::invalid_params().data("URL elicitation registration changed"));
     }
     state.sessions.take_url_route(&elicitation_id, registration);
-    flush_runtime(&mut state, &context.sink);
+    refresh_observer_timers(&mut state);
     Ok(())
 }
 
@@ -691,10 +661,7 @@ async fn create_terminal(
     let session_id = request.session_id.0.to_string();
     let (owner, filesystem) = context.workspace(&session_id).await?;
     let transfer = prepare_response_task(&connection, async move {
-        let response = terminals
-            .in_workspace(filesystem)
-            .create_for_incarnation(request, owner.incarnation)
-            .await?;
+        let response = terminals.in_workspace(filesystem).create(request).await?;
         let local_turn = context.continue_local().await;
         let validation = match &local_turn {
             Ok(_) => {
@@ -708,7 +675,6 @@ async fn create_terminal(
                     .and_then(|_| {
                         register_created_terminal_locked(
                             &mut state,
-                            &context.sink,
                             &owner,
                             &response.terminal_id.0,
                         )
@@ -801,7 +767,7 @@ async fn terminal_release(
         let (response, snapshot) = terminals.release_with_snapshot(request).await?;
         let _turn = context.continue_local().await?;
         let mut state = context.state.lock().await;
-        publish_terminal_snapshot(&mut state, &context.sink, snapshot);
+        publish_terminal_snapshot(&mut state, snapshot);
         Ok(response)
     })?;
     drop(turn);
@@ -871,17 +837,21 @@ mod tests {
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    fn context() -> (AgentContext, Scheduling, mpsc::UnboundedReceiver<String>) {
-        let state = Arc::new(Mutex::new(BridgeState::default()));
+    fn context() -> (
+        AgentContext,
+        Scheduling,
+        mpsc::UnboundedReceiver<BridgeEvent>,
+    ) {
+        let state = Arc::new(BridgeLock::new(BridgeState::default()));
         let (events, receiver) = mpsc::unbounded_channel();
-        let sink = EventSink { tx: events.into() };
+        let sink = EventSink { tx: events };
         let epoch = state.try_lock().unwrap().sessions.epoch().to_owned();
         let (scheduling, ingress) =
             Scheduling::new(epoch.clone(), sink.clone(), CancellationToken::new()).unwrap();
         (
             AgentContext {
                 state,
-                mcp: McpManager::new(PathBuf::from("/tmp"), Vec::new()),
+                mcp: McpManager::new(PathBuf::from("/tmp"), Vec::new(), Arc::default()),
                 sink,
                 terminals: None,
                 filesystem: None,
@@ -890,12 +860,12 @@ mod tests {
                 dispatch_owner: RequestOwner {
                     epoch,
                     session_id: None,
-                    incarnation: None,
                     operation_id: "incoming-test".to_owned(),
                     attempt_id: Some("allocation".to_owned()),
                 },
                 url_registration: None,
                 request_lease: None,
+                request_scope: None,
             },
             scheduling,
             receiver,
@@ -913,7 +883,7 @@ mod tests {
             let owner = if scoped {
                 let mut state = context.state.lock().await;
                 let epoch = state.sessions.epoch().to_owned();
-                let incarnation = state
+                state
                     .sessions
                     .open_new(
                         &epoch,
@@ -922,13 +892,8 @@ mod tests {
                         json!({"sessionId":"session"}),
                     )
                     .unwrap();
-                session_mirror(&mut state).register_new("session", incarnation);
-                Some(
-                    state
-                        .sessions
-                        .resource_owner("session", incarnation)
-                        .unwrap(),
-                )
+                session_mirror(&mut state).register_new("session");
+                Some(state.sessions.resource_owner("session").unwrap())
             } else {
                 None
             };
@@ -936,9 +901,9 @@ mod tests {
                 owner: owner.clone(),
                 dispatch_owner: context.dispatch_owner.clone(),
                 url_registration: None,
+                request_scope: None,
             };
             route.dispatch_owner.session_id = owner.as_ref().map(|owner| owner.session_id.clone());
-            route.dispatch_owner.incarnation = owner.as_ref().map(|owner| owner.incarnation);
             route.dispatch_owner.attempt_id = Some("old".to_owned());
             let method = if kind == InboundRequestKind::Permission {
                 "session/request_permission"
@@ -968,13 +933,7 @@ mod tests {
                     let (sender, receiver) = oneshot::channel();
                     state
                         .sessions
-                        .upsert_permission(
-                            &epoch,
-                            &owner.session_id,
-                            owner.incarnation,
-                            allocation,
-                            json!({}),
-                        )
+                        .upsert_permission(&epoch, &owner.session_id, allocation, json!({}))
                         .unwrap();
                     state
                         .sessions
@@ -983,7 +942,6 @@ mod tests {
                             allocation.to_owned(),
                             PermissionResponder {
                                 tool_call_id: "tool".to_owned(),
-                                option_ids: HashSet::new(),
                                 sender,
                             },
                         )
@@ -995,14 +953,13 @@ mod tests {
                         .sessions
                         .upsert_elicitation(
                             &epoch,
-                            owner.map(|owner| (owner.session_id.as_str(), owner.incarnation)),
+                            owner.map(|owner| owner.session_id.as_str()),
                             allocation,
                             json!({"mode":"form"}),
                         )
                         .unwrap();
                     let responder = ElicitationResponder {
                         url_elicitation_id: None,
-                        request: json!({"mode":"form"}),
                         sender,
                     };
                     if let Some(owner) = owner {
@@ -1198,6 +1155,7 @@ mod tests {
                     owner: None,
                     dispatch_owner: context.dispatch_owner.clone(),
                     url_registration: None,
+                    request_scope: None,
                 };
                 route.dispatch_owner.attempt_id = Some(format!("allocation-{index}"));
                 let lease = inbound

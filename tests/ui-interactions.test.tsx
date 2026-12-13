@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 
-import { act, type ReactNode } from "react";
+import { act, type ComponentProps, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ContentBlock } from "@agentclientprotocol/sdk";
@@ -44,7 +44,7 @@ describe("ACP interactive UI contract", () => {
         { type: "diff", path: "/workspace/config.ts", oldText: "old", newText: "new" },
         { type: "terminal", terminalId: "terminal" },
       ] }}
-      terminalSnapshots={[{ terminalId: "terminal", sessionId: "session", output: "Checked configuration", truncated: false }]}
+      terminalSnapshots={[{ terminalId: "terminal", sessionId: "session", output: "Checked configuration", truncated: false, released: false }]}
       onRespond={onRespond}
     />);
     const subject = requireElement(container.querySelector(".permission-subject"));
@@ -379,6 +379,98 @@ describe("ACP interactive UI contract", () => {
       .find((entry) => entry.querySelector(".debug-info-label > span")?.textContent === "Locations") ?? null);
     expect(JSON.parse(requireElement(locationEntry.querySelector("pre code")).textContent ?? "null"))
       .toEqual(locations);
+  });
+
+  it("renders zero-based tool locations, diffs, and terminal references faithfully", async () => {
+    await render(root, (
+      <Conversation
+        timeline={[{
+          id: "tool:fixture",
+          type: "tool",
+          call: {
+            toolCallId: "fixture",
+            title: "shell · cat /workspace/fixture.ts",
+            kind: "execute",
+            status: "completed",
+            rawInput: { command: "cat /workspace/fixture.ts", timeoutMs: 10_000 },
+            locations: [{ path: "/workspace/fixture.ts", line: 0 }],
+            content: [
+              {
+                type: "content",
+                content: {
+                  type: "text",
+                  text: "**literal tool output**\n\n- first result",
+                },
+              },
+              {
+                type: "diff",
+                path: "/workspace/fixture.ts",
+                oldText: "before",
+                newText: "after",
+              },
+              { type: "terminal", terminalId: "terminal-1" },
+            ],
+          },
+          raw: [],
+        }, {
+          id: "tool:structured",
+          type: "tool",
+          call: {
+            toolCallId: "structured",
+            title: "fetch · Load project metadata",
+            kind: "fetch",
+            status: "completed",
+            rawInput: { uri: "https://example.test/project" },
+            rawOutput: { status: 200, project: "attyd" },
+          },
+          raw: [{ update: { sessionUpdate: "tool_call" } }],
+        }]}
+        terminalSnapshots={[{
+          sessionId: "session",
+          terminalId: "terminal-1",
+          output: "command output",
+          truncated: true,
+          exitStatus: { exitCode: 0 },
+          released: true,
+        }]}
+      />
+    ));
+    for (const disclosure of container.querySelectorAll<HTMLElement>(".tool-disclosure")) await click(disclosure);
+    const html = container.innerHTML;
+
+    expect(html).toContain("Locations");
+    expect(html).toContain('"line": 0');
+    expect(html).toContain('class="change-review-line line-removed"');
+    expect(html).toContain('class="change-review-line line-added"');
+    expect(html).toContain("before");
+    expect(html).toContain("after");
+    expect(html).toContain("terminal-1");
+    expect(html).toContain("command output");
+    expect(html).toContain("Completed");
+    expect(html).toContain("Earlier output was truncated.");
+    expect(html).toContain('<div class="structured-scalar structured-markdown">');
+    expect(html).toContain("<strong>literal tool output</strong>");
+    expect(html).toContain("<li>first result</li>");
+    expect(html).toContain('data-tool-status="completed"');
+    expect(html).toContain('data-live="false"');
+    expect(html).toContain('aria-label="Tool status: Completed"');
+    expect(html).toContain('<strong title="shell · cat /workspace/fixture.ts">shell · cat /workspace/fixture.ts</strong>');
+    expect(html).toContain('<strong title="fetch · Load project metadata">fetch · Load project metadata</strong>');
+    expect(html).not.toContain("Description");
+    expect(html).not.toContain('class="locations"');
+    expect(html).toContain("Input");
+    expect(html).toContain("command");
+    expect(html).toContain("timeoutMs");
+    expect(html).toContain("Output");
+    expect(html).toContain("status");
+    expect(html).toContain("project");
+    expect(html).toContain("attyd");
+    expect(html.match(/class="structured-data"/g)?.length).toBeGreaterThanOrEqual(3);
+    expect(html).toContain('aria-label="Tool info"');
+    expect(html).toContain('aria-label="Tool debug information"');
+    expect(html).toContain("Tool call ID");
+    expect(html).toContain("Latest source event");
+    expect(html).not.toContain("open=\"\"");
   });
 
   it("keeps ACP tools collapsed by default and preserves manual disclosure", async () => {
@@ -1242,9 +1334,7 @@ describe("ACP interactive UI contract", () => {
       { type: "text", text: "Description A:", annotations: { audience: ["user"] }, _meta: { source: "A" } },
       { type: "image", uri: "file:///A.png", mimeType: "image/png", data: "AQID" },
       { type: "text", text: "Description B:", _meta: { source: "B" } },
-      { type: "resource_link", uri: "attyd://attachment/B.png", name: "B.png", _meta: {
-        "attyd/attachment": { id: "a".repeat(64), sessionId: "session", bridgeEpoch: "epoch", sessionIncarnation: 1 },
-      } },
+      { type: "resource_link", uri: "urn:fixture:B.png", name: "B.png", _meta: { source: "B-link" } },
     ];
     await render(root, <PromptComposer disabled={false} running={false} commands={[]}
       draft={{ id: "interleaved", blocks }} onSubmit={onSubmit} onCancel={vi.fn()} />);
@@ -1276,7 +1366,7 @@ describe("ACP interactive UI contract", () => {
   });
 
   it("uses commands in the focused restored text and appends links without reordering", async () => {
-    const onSubmit = vi.fn(() => false);
+    const onSubmit = vi.fn<ComponentProps<typeof PromptComposer>["onSubmit"]>(() => false);
     const blocks: ContentBlock[] = [
       { type: "text", text: "First", _meta: { keep: true } },
       { type: "resource_link", uri: "urn:fixture:A", name: "A" },
@@ -1326,7 +1416,7 @@ describe("ACP interactive UI contract", () => {
   });
 
   it("preserves attachment-only prompts and appends newly pasted files in order", async () => {
-    const onSubmit = vi.fn(() => false);
+    const onSubmit = vi.fn<ComponentProps<typeof PromptComposer>["onSubmit"]>(() => false);
     const blocks: ContentBlock[] = [{ type: "resource_link", uri: "urn:fixture:original", name: "Original" }];
     await render(root, <PromptComposer disabled={false} running={false} commands={[]}
       capabilities={{ embeddedContext: true }}
@@ -1564,7 +1654,7 @@ describe("ACP interactive UI contract", () => {
       .toEqual(["ChatGPT Codex", "Codex CLI"]);
 
     await click(requireElement([...controls.querySelectorAll('[role="option"]')]
-      .find((option) => option.textContent === "Codex CLI")));
+      .find((option) => option.textContent === "Codex CLI") ?? null));
     expect(onConfig).toHaveBeenCalledWith("provider", "codex_cli");
     expect(document.activeElement).toBe(provider);
   });

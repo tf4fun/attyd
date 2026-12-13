@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use agent_client_protocol::schema::v1::{
     CreateElicitationResponse, ElicitationAction, RequestPermissionOutcome,
@@ -9,11 +8,10 @@ use serde_json::Value;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::bridge::SessionViewWaiter;
 use crate::semantic::SessionUpdateSemanticState;
 use crate::session_observers::SessionObservers;
 
-/// Non-cloneable handles and ingest buffers for one session incarnation.
+/// Non-cloneable handles and ingest buffers for one session.
 /// Business admission, lifecycle and turn execution remain in SessionState.
 #[derive(Default)]
 pub(crate) struct SessionResources {
@@ -22,6 +20,9 @@ pub(crate) struct SessionResources {
     pub(crate) attachment: AttachmentDelivery,
     pub(crate) materialization: Option<MaterializationResources>,
     pub(crate) history_sync: Option<HistorySyncResources>,
+    /// Independent control actions owned by this allocation, from admission
+    /// through their command's final cleanup (including response reduction).
+    pub(crate) control_requests: HashSet<String>,
     pub(crate) permissions: HashMap<String, PermissionResponder>,
     pub(crate) elicitations: HashMap<String, ElicitationResponder>,
     pub(crate) observers: SessionObservers,
@@ -38,22 +39,18 @@ pub(crate) struct SyncControlCandidate {
     pub(crate) bytes: usize,
 }
 
-/// An external continuation can retain this token without cloning the ingest state.
-#[derive(Clone)]
-pub(crate) struct SessionUpdateOwner {
-    pub(crate) incarnation: Option<u64>,
-    pub(crate) allocation: Arc<()>,
-}
-
+/// The validation state a load replaced, settled by that load's attempt.
 pub(crate) struct ReplayValidationBackup {
-    pub(crate) owner: SessionUpdateOwner,
+    pub(crate) attempt_id: String,
     pub(crate) previous: Option<SessionUpdateSemanticState>,
 }
 
 pub(crate) struct MaterializationResources {
     pub(crate) attempt_id: String,
-    pub(crate) waiters: Vec<SessionViewWaiter>,
     pub(crate) cancellation: CancellationToken,
+    /// The current attachment attempt already recorded its load failure in the registry.
+    /// Its result owner must release the resource without reporting that failure a second time.
+    pub(crate) failure_recorded: bool,
 }
 
 /// One optional history workflow owns this slot for its whole lifetime:
@@ -75,13 +72,11 @@ pub(crate) struct HistorySyncOwner {
 
 pub(crate) struct PermissionResponder {
     pub(crate) tool_call_id: String,
-    pub(crate) option_ids: HashSet<String>,
     pub(crate) sender: oneshot::Sender<RequestPermissionResponse>,
 }
 
 pub(crate) struct ElicitationResponder {
     pub(crate) url_elicitation_id: Option<String>,
-    pub(crate) request: Value,
     pub(crate) sender: oneshot::Sender<CreateElicitationResponse>,
 }
 
@@ -89,7 +84,8 @@ impl SessionResources {
     /// Cancel externally awaited work explicitly before removing its owner.
     /// Sending a terminal result also distinguishes retirement from an accidentally
     /// dropped sender. Repeated cancellation is harmless because handles are moved.
-    pub(crate) fn cancel(&mut self, reason: &str) {
+    pub(crate) fn cancel(&mut self) {
+        self.control_requests.clear();
         for (_, permission) in self.permissions.drain() {
             let _ = permission.sender.send(RequestPermissionResponse::new(
                 RequestPermissionOutcome::Cancelled,
@@ -102,9 +98,6 @@ impl SessionResources {
         }
         if let Some(materialization) = self.materialization.take() {
             materialization.cancellation.cancel();
-            for waiter in materialization.waiters {
-                waiter.cancel(reason);
-            }
         }
         if let Some(history_sync) = self.history_sync.take() {
             history_sync.cancellation.cancel();
@@ -116,16 +109,15 @@ impl SessionResources {
 impl Drop for SessionResources {
     fn drop(&mut self) {
         // Covers connection teardown as well as explicit Registry retirement.
-        self.cancel("session resource owner was dropped");
+        self.cancel();
     }
 }
 
-/// A lightweight global route to one incarnation's real resource owner.
+/// A lightweight global route to one session's real resource owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionResourceOwner {
     pub(crate) epoch: String,
     pub(crate) session_id: String,
-    pub(crate) incarnation: u64,
 }
 
 /// One accepted URL registration, including request-scoped flows without a session owner.
@@ -137,15 +129,10 @@ pub(crate) struct UrlRegistration {
 }
 
 impl SessionResourceOwner {
-    pub(crate) fn new(
-        epoch: impl Into<String>,
-        session_id: impl Into<String>,
-        incarnation: u64,
-    ) -> Self {
+    pub(crate) fn new(epoch: impl Into<String>, session_id: impl Into<String>) -> Self {
         Self {
             epoch: epoch.into(),
             session_id: session_id.into(),
-            incarnation,
         }
     }
 }

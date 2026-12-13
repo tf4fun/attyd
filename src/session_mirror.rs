@@ -1,97 +1,40 @@
-use std::borrow::Borrow;
 use std::sync::Arc;
 
-use serde::Serialize;
 use serde_json::Value;
 
-use crate::history_cache::{
-    HistoryCacheError, HistorySnapshot, SessionKey, fold_history_update, normalize_history_updates,
-};
-
+use crate::history_cache::HistoryCacheError;
+use crate::history_replay::Replay;
+use crate::protocol::op::operation_id;
+use crate::protocol::timeline::History;
 use crate::runtime_state::SessionOperationKind;
 #[cfg(test)]
 pub(crate) use crate::session_registry::SessionRegistry as SessionMirror;
 use crate::session_registry::{SessionEntry, SessionRegistry};
-use crate::session_state::{CompletedTurnOutcome, SessionAdmission};
+use crate::session_state::SessionAdmission;
 pub(crate) use crate::session_state::{
-    MirrorError, MirrorPhase, SessionState as MirrorSessionState, TurnAdmission, TurnOverlay,
+    MirrorError, MirrorPhase, SessionState as MirrorSessionState,
 };
 
-pub(crate) struct SessionView {
-    pub session: SessionHistoryView,
-    pub baseline: Arc<HistorySnapshot>,
-}
-
-/// The history view contains only published fields. In particular, taking a
-/// history snapshot never clones live resource registries or admission state.
-#[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct SessionHistoryView {
-    pub session_id: String,
-    pub incarnation: u64,
-    pub view_revision: u64,
-    pub history_revision: Option<String>,
-    pub phase: MirrorPhase,
-    pub active_turn: Option<TurnOverlay>,
-    pub turn_outcomes: Vec<CompletedTurnOutcome>,
-    pub sync_error: Option<String>,
-    pub history_notice: Option<String>,
-}
-
-impl From<&MirrorSessionState> for SessionHistoryView {
-    fn from(state: &MirrorSessionState) -> Self {
-        Self {
-            session_id: state.session_id.clone(),
-            incarnation: state.incarnation,
-            view_revision: state.view_revision,
-            history_revision: state.history_revision.clone(),
-            phase: state.phase,
-            active_turn: state.active_turn.clone(),
-            turn_outcomes: state.turn_outcomes.clone(),
-            sync_error: state.sync_error.clone(),
-            history_notice: state.history_notice.clone(),
-        }
-    }
-}
-
 impl SessionRegistry {
-    pub(crate) fn register_cold(&mut self, session_id: impl Into<String>, incarnation: u64) {
-        self.register_history(session_id.into(), incarnation, false);
+    pub(crate) fn register_cold(&mut self, session_id: impl Into<String>) {
+        self.register_history(session_id.into(), false);
     }
 
-    pub(crate) fn register_new(&mut self, session_id: impl Into<String>, incarnation: u64) {
-        self.register_history(session_id.into(), incarnation, true);
+    pub(crate) fn register_new(&mut self, session_id: impl Into<String>) {
+        self.register_history(session_id.into(), true);
     }
 
-    fn register_history(&mut self, session_id: String, incarnation: u64, ready: bool) {
-        self.next_incarnation = self.next_incarnation.max(incarnation);
-        if let Some(previous) = self
-            .sessions
-            .get(&session_id)
-            .map(|entry| entry.state.incarnation)
-        {
-            self.clear_history_for_replacement(&session_id, previous);
-            if previous != incarnation {
-                self.retire_entry(&session_id, previous, "session incarnation was replaced");
-            }
-        }
-        let snapshot = self
-            .history
-            .install_empty(SessionKey::new(session_id.clone(), incarnation));
+    fn register_history(&mut self, session_id: String, ready: bool) {
+        self.clear_history_for_replacement(&session_id);
         let mut state = if ready {
-            MirrorSessionState::ready(
-                session_id.clone(),
-                incarnation,
-                snapshot.revision().to_string(),
-            )
+            MirrorSessionState::ready(session_id.clone())
         } else {
-            MirrorSessionState::cold(session_id.clone(), incarnation)
+            MirrorSessionState::cold(session_id.clone())
         };
         if let Some(entry) = self.sessions.get_mut(&session_id) {
             state.live = entry.state.live.take();
             state.operation = entry.state.operation.take();
-            state.view_revision = entry.state.view_revision;
-            entry.state = state;
+            *entry.state = state;
         } else {
             self.sessions.insert(session_id, SessionEntry::new(state));
         }
@@ -100,11 +43,10 @@ impl SessionRegistry {
     pub(crate) fn begin_load(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         attempt_id: impl Into<String>,
     ) -> Result<(), MirrorError> {
         let attempt_id = attempt_id.into();
-        let session = self.require_state_mut(session_id, incarnation)?;
+        let session = self.require_state_mut(session_id)?;
         if !matches!(
             session.phase,
             MirrorPhase::Cold
@@ -124,8 +66,8 @@ impl SessionRegistry {
         {
             return Err(MirrorError::WrongPhase);
         }
-        let key = SessionKey::new(session_id, incarnation);
-        self.history.begin_candidate(key, attempt_id.clone())?;
+        self.history
+            .begin_candidate(session_id, attempt_id.clone())?;
         let entry = self
             .sessions
             .get_mut(session_id)
@@ -147,185 +89,123 @@ impl SessionRegistry {
         }
         session.load_attempt = Some(attempt_id);
         session.sync_error = None;
-        session.view_revision = next_revision(session.view_revision);
         Ok(())
     }
 
     pub(crate) fn load_candidate(
         &self,
         session_id: &str,
-        incarnation: u64,
         attempt_id: &str,
     ) -> Result<crate::history_replay::ReplayCandidate, MirrorError> {
-        let session = self.require_state(session_id, incarnation)?;
+        let session = self.require_state(session_id)?;
         if session.load_attempt.as_deref() != Some(attempt_id) {
             return Err(MirrorError::OperationMismatch);
         }
-        Ok(self
-            .history
-            .candidate(&SessionKey::new(session_id, incarnation), attempt_id)?)
+        Ok(self.history.candidate(session_id, attempt_id)?)
     }
 
+    #[cfg(test)]
     pub(crate) fn append_load_update(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         attempt_id: &str,
         update: Value,
     ) -> Result<(), MirrorError> {
-        let session = self.require_state(session_id, incarnation)?;
-        if session.load_attempt.as_deref() != Some(attempt_id)
-            || !matches!(
-                session.phase,
-                MirrorPhase::Loading | MirrorPhase::Reconciling
-            )
-        {
-            return Err(MirrorError::OperationMismatch);
-        }
-        self.history.append_candidate(
-            &SessionKey::new(session_id, incarnation),
-            attempt_id,
-            update,
-        )?;
+        self.append_load_update_with_meta(session_id, attempt_id, update, None)
+    }
+
+    /// `envelope` is the notification's `_meta`, kept beside the update (§3.5).
+    pub(crate) fn append_load_update_with_meta(
+        &mut self,
+        session_id: &str,
+        attempt_id: &str,
+        update: Value,
+        envelope: Option<&Value>,
+    ) -> Result<(), MirrorError> {
+        self.require_load(session_id, attempt_id)?;
+        self.history
+            .append_candidate_with_meta(session_id, attempt_id, update, envelope)?;
         Ok(())
     }
 
     pub(crate) fn invalidate_load(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         attempt_id: &str,
     ) -> Result<(), MirrorError> {
-        let session = self.require_state(session_id, incarnation)?;
-        if session.load_attempt.as_deref() != Some(attempt_id)
-            || !matches!(
-                session.phase,
-                MirrorPhase::Loading | MirrorPhase::Reconciling
-            )
-        {
-            return Err(MirrorError::OperationMismatch);
-        }
-        self.history.poison_candidate(
-            &SessionKey::new(session_id, incarnation),
-            attempt_id,
-            HistoryCacheError::InvalidReplay,
-        )?;
+        self.require_load(session_id, attempt_id)?;
+        self.history
+            .poison_candidate(session_id, attempt_id, HistoryCacheError::InvalidReplay)?;
         Ok(())
     }
 
+    /// Commits a replay: the session's timeline is the replay's.
     pub(crate) fn commit_load(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         attempt_id: &str,
-    ) -> Result<Arc<HistorySnapshot>, MirrorError> {
-        let session = self.require_state(session_id, incarnation)?;
-        if session.load_attempt.as_deref() != Some(attempt_id)
-            || !matches!(
-                session.phase,
-                MirrorPhase::Loading | MirrorPhase::Reconciling
-            )
-        {
-            return Err(MirrorError::OperationMismatch);
-        }
-        let load_phase = session.phase;
-        let key = SessionKey::new(session_id, incarnation);
-        if session.phase == MirrorPhase::Reconciling {
-            let prior = self
-                .history
-                .peek(&key)
-                .ok_or(MirrorError::InconsistentHistory)?;
-            let replay = self.history.candidate(&key, attempt_id)?;
-            let data = replay.lock();
-            let candidate = data.updates()?;
-            let Some(prefix_end) = history_prefix_end(candidate, prior.updates()) else {
-                return Err(MirrorError::InconsistentHistory);
-            };
-            let turn = session
-                .active_turn
-                .as_ref()
-                .ok_or(MirrorError::InconsistentHistory)?;
-            if prefix_end >= candidate.len()
-                || !replay_suffix_starts_with_prompt(&candidate[prefix_end..], &turn.prompt)
-            {
-                return Err(MirrorError::InconsistentHistory);
-            }
-            if !replay_contains_completed_turn(&candidate[prefix_end..], &turn.updates) {
-                return Err(MirrorError::InconsistentHistory);
-            }
-        }
-        session.validate_history_commit()?;
-        let old_bytes = session.active_overlay_bytes;
-        let snapshot = self.history.commit_candidate(&key, attempt_id)?;
-        let session = self
-            .sessions
-            .get_mut(session_id)
-            .map(|entry| &mut entry.state)
-            .expect("session was validated above");
-        session.history_committed(
-            snapshot.revision().to_string(),
-            snapshot.updates().len(),
-            load_phase == MirrorPhase::Loading,
-        );
-        self.overlay_bytes = self.overlay_bytes.saturating_sub(old_bytes);
-        self.prune_retained_terminals(&key, snapshot.updates());
-        Ok(snapshot)
+    ) -> Result<(), MirrorError> {
+        let replay = self.commit_history(session_id, attempt_id)?;
+        self.replace_session_timeline(session_id, replay.timeline);
+        Ok(())
     }
 
-    // Resume notifications are useful context, but do not promise a full replay.
+    /// Ends a load with its replay; a failed or stale load leaves the timeline.
+    fn commit_history(
+        &mut self,
+        session_id: &str,
+        attempt_id: &str,
+    ) -> Result<Replay, MirrorError> {
+        self.require_load(session_id, attempt_id)?;
+        let replay = self.history.commit_candidate(session_id, attempt_id)?;
+        self.require_state_mut(session_id)?.history_settled();
+        Ok(replay)
+    }
+
+    // Resume notifications are useful context, but do not promise a full replay:
+    // they never replace a timeline the bridge already knows.
     pub(crate) fn commit_attachment_cache(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         attempt_id: &str,
-    ) -> Result<Arc<HistorySnapshot>, MirrorError> {
-        let snapshot = self.commit_load(session_id, incarnation, attempt_id)?;
-        self.require_state_mut(session_id, incarnation)?.phase = MirrorPhase::Cold;
-        Ok(snapshot)
+    ) -> Result<(), MirrorError> {
+        let replay = self.commit_history(session_id, attempt_id)?;
+        self.adopt_session_timeline(session_id, replay.timeline);
+        self.require_state_mut(session_id)?.phase = MirrorPhase::Cold;
+        Ok(())
     }
 
-    pub(crate) fn use_cached_history(
-        &mut self,
-        session_id: &str,
-        incarnation: u64,
-        updates: &[Value],
-        notice: String,
-    ) -> Result<(), MirrorError> {
-        let session = self.require_state_mut(session_id, incarnation)?;
+    /// The session goes on with the timeline it has, or with an empty partial one if it knows
+    /// none: the Agent gave no replay (protocol S1).
+    pub(crate) fn use_cached_history(&mut self, session_id: &str) -> Result<(), MirrorError> {
+        let session = self.require_state_mut(session_id)?;
         if session.active_turn.is_some() || session.load_attempt.is_some() {
             return Err(MirrorError::WrongPhase);
         }
-        session.phase = MirrorPhase::Cold;
-        let attempt = "bridge-cache-fallback";
-        self.begin_load(session_id, incarnation, attempt)?;
-        for update in updates {
-            self.append_load_update(session_id, incarnation, attempt, update.clone())?;
+        if session.timeline.is_none() {
+            // The context the Agent gave is no replay: what came before is not
+            // known to be there (memory model §6.1).
+            session.timeline = Some(Arc::default());
+            session.history = Some(History::Partial);
+            session.timeline_epoch = Some(operation_id());
         }
-        self.commit_load(session_id, incarnation, attempt)?;
-        self.require_state_mut(session_id, incarnation)?
-            .history_notice = Some(notice);
+        session.history_settled();
         Ok(())
     }
 
     pub(crate) fn fail_load(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         attempt_id: &str,
         message: impl Into<String>,
         retryable: bool,
     ) -> Result<(), MirrorError> {
-        let session = self.require_state(session_id, incarnation)?;
+        let session = self.require_state(session_id)?;
         if session.load_attempt.as_deref() != Some(attempt_id) {
             return Err(MirrorError::OperationMismatch);
         }
-        let key = SessionKey::new(session_id, incarnation);
-        self.history.abort_candidate(&key, attempt_id)?;
-        let session = self
-            .sessions
-            .get_mut(session_id)
-            .map(|entry| &mut entry.state)
-            .expect("session was validated above");
+        self.history.abort_candidate(session_id, attempt_id)?;
+        let session = self.require_state_mut(session_id)?;
         let origin = session.load_origin.take();
         session.load_attempt = None;
         session.sync_error = Some(message.into());
@@ -339,606 +219,274 @@ impl SessionRegistry {
         } else {
             MirrorPhase::Blocked
         };
-        session.view_revision = next_revision(session.view_revision);
         Ok(())
     }
 
+    /// Admits a prompt's turn; returns its operation.
     pub(crate) fn start_turn(
         &mut self,
         session_id: &str,
-        incarnation: u64,
-        expected_history_revision: &str,
         client_intent_id: &str,
         prompt: Vec<Value>,
-    ) -> Result<TurnAdmission, MirrorError> {
+    ) -> Result<String, MirrorError> {
         let next_operation = self.next_operation.wrapping_add(1).max(1);
         let operation_id = format!("{}:{}", self.epoch, next_operation);
-        let session = self.require_state_mut(session_id, incarnation)?;
-        let old_bytes = session.active_overlay_bytes;
-        let admission = session.admit_turn(
-            operation_id,
-            expected_history_revision,
+        self.require_state_mut(session_id)?.admit_turn(
+            operation_id.clone(),
             client_intent_id,
             prompt,
         )?;
-        let new_bytes = session.active_overlay_bytes;
-        if matches!(admission, TurnAdmission::Accepted { .. }) {
-            self.next_operation = next_operation;
-        }
-        self.overlay_bytes = self
-            .overlay_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        Ok(admission)
+        self.next_operation = next_operation;
+        Ok(operation_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn append_turn_update(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         update: Value,
     ) -> Result<(), MirrorError> {
-        let session = self.require_state_mut(session_id, incarnation)?;
-        let old_bytes = session.active_overlay_bytes;
-        session.append_turn_update(operation_id, update)?;
-        let new_bytes = session.active_overlay_bytes;
-        self.overlay_bytes = self
-            .overlay_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        Ok(())
+        self.append_turn_update_with_meta(session_id, operation_id, update, None)
     }
 
+    pub(crate) fn append_turn_update_with_meta(
+        &mut self,
+        session_id: &str,
+        operation_id: &str,
+        update: Value,
+        envelope: Option<&Value>,
+    ) -> Result<(), MirrorError> {
+        self.require_state_mut(session_id)?
+            .append_turn_update_with_meta(operation_id, update, envelope)
+    }
+
+    /// A conversation update outside a turn. A completed turn being reconciled
+    /// keeps it in its overlay. The timeline reduces it in both cases.
+    #[cfg(test)]
     pub(crate) fn append_session_update(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         update: Value,
     ) -> Result<(), MirrorError> {
-        let session = self.require_state(session_id, incarnation)?;
+        self.append_session_update_with_meta(session_id, update, None)
+    }
+
+    /// A permission request's `toolCall` joins the session's entries like a tool update
+    /// (memory model §3.2). A session being loaded keeps its own history and ignores it.
+    pub(crate) fn reduce_permission_tool_call(
+        &mut self,
+        session_id: &str,
+        tool_call: &Value,
+    ) -> Result<(), MirrorError> {
+        let session = self.require_state_mut(session_id)?;
         if session.load_attempt.is_some() {
             return Err(MirrorError::WrongPhase);
         }
-        if session.phase == MirrorPhase::Reconciling {
-            let old_bytes = session.active_overlay_bytes;
-            let session = self.require_state_mut(session_id, incarnation)?;
-            session.append_reconciling_update(update)?;
-            let new_bytes = session.active_overlay_bytes;
-            self.overlay_bytes = self
-                .overlay_bytes
-                .saturating_sub(old_bytes)
-                .saturating_add(new_bytes);
-            return Ok(());
+        if let Some(timeline) = session.timeline.as_mut() {
+            Arc::make_mut(timeline).reduce_permission_tool_call(tool_call);
         }
-        if session.phase != MirrorPhase::Ready {
-            return Err(MirrorError::WrongPhase);
-        }
-        let snapshot = self
-            .history
-            .append_committed_updates(&SessionKey::new(session_id, incarnation), &[update])?;
-        let session = self
-            .sessions
-            .get_mut(session_id)
-            .map(|entry| &mut entry.state)
-            .expect("validated session");
-        session.history_revision = Some(snapshot.revision().to_string());
-        session.view_revision = next_revision(session.view_revision);
         Ok(())
     }
 
-    pub(crate) fn retain_terminal_output(
+    pub(crate) fn append_session_update_with_meta(
         &mut self,
         session_id: &str,
-        incarnation: u64,
-        terminal_id: &str,
-        terminal: &Value,
-    ) -> Result<bool, MirrorError> {
-        let session = self.require_state(session_id, incarnation)?;
-        if terminal.get("released").and_then(Value::as_bool) != Some(true)
-            || terminal.get("outputAppend").and_then(Value::as_bool) == Some(true)
-        {
-            return Ok(false);
+        update: Value,
+        envelope: Option<&Value>,
+    ) -> Result<(), MirrorError> {
+        let session = self.require_state_mut(session_id)?;
+        if session.load_attempt.is_some() {
+            return Err(MirrorError::WrongPhase);
         }
-        let key = SessionKey::new(session_id, incarnation);
-        if self
-            .retained_terminals
-            .get(&key)
-            .is_some_and(|terminals| terminals.contains_key(terminal_id))
-        {
-            return Ok(false);
+        match session.phase {
+            MirrorPhase::Reconciling => session.append_reconciling_update(update, envelope),
+            MirrorPhase::Ready => {
+                session.append_idle_update(&update, envelope);
+                Ok(())
+            }
+            _ => Err(MirrorError::WrongPhase),
         }
-        let referenced = session.active_turn.as_ref().is_some_and(|turn| {
-            turn.updates
-                .iter()
-                .any(|update| references_terminal(update, terminal_id))
-        }) || self.history.peek(&key).is_some_and(|history| {
-            history
-                .updates()
-                .iter()
-                .any(|update| references_terminal(update, terminal_id))
-        });
-        if !referenced {
-            return Ok(false);
-        }
-        let retained = serde_json::json!({
-            "sessionId": session_id,
-            "terminalId": terminal_id,
-            "output": terminal.get("output").cloned().unwrap_or(Value::String(String::new())),
-            "truncated": terminal.get("truncated").cloned().unwrap_or(Value::Bool(false)),
-            "exitStatus": terminal.get("exitStatus").cloned().unwrap_or(Value::Null),
-            "released": true,
-        });
-        self.retained_terminal_bytes = self
-            .retained_terminal_bytes
-            .saturating_add(serialized_len(&retained));
-        self.retained_terminals
-            .entry(key)
-            .or_default()
-            .insert(terminal_id.to_string(), retained);
-        let session = self
-            .sessions
-            .get_mut(session_id)
-            .map(|entry| &mut entry.state)
-            .expect("session was validated above");
-        session.view_revision = next_revision(session.view_revision);
-        Ok(true)
     }
 
     pub(crate) fn complete_turn(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         terminal: Value,
     ) -> Result<(), MirrorError> {
-        let session = self.require_state_mut(session_id, incarnation)?;
-        let old_bytes = session.active_overlay_bytes;
-        session.complete_turn(operation_id, terminal)?;
-        let new_bytes = session.active_overlay_bytes;
-        self.overlay_bytes = self
-            .overlay_bytes
-            .saturating_sub(old_bytes)
-            .saturating_add(new_bytes);
-        Ok(())
+        self.require_state_mut(session_id)?
+            .complete_turn(operation_id, terminal)
     }
 
-    pub(crate) fn commit_completed_turn_from_memory(
+    /// The completed turn is in the session's timeline: the session is ready.
+    pub(crate) fn commit_completed_turn(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
-    ) -> Result<Arc<HistorySnapshot>, MirrorError> {
-        let session = self.require_state(session_id, incarnation)?;
+    ) -> Result<(), MirrorError> {
+        let session = self.require_state_mut(session_id)?;
         if session.phase != MirrorPhase::Reconciling {
             return Err(MirrorError::WrongPhase);
         }
-        let turn = session
+        if session
             .active_turn
             .as_ref()
-            .filter(|turn| turn.operation_id == operation_id && turn.terminal.is_some())
-            .ok_or(MirrorError::OperationMismatch)?
-            .clone();
-        session
-            .history_revision
-            .as_ref()
-            .ok_or(MirrorError::InconsistentHistory)?;
-        session.validate_history_commit()?;
-        let active_overlay_bytes = session.active_overlay_bytes;
-        let mut suffix = if replay_suffix_starts_with_prompt(&turn.updates, &turn.prompt) {
-            // Prefer the Agent's echo, including message IDs and metadata. This
-            // comparison is scoped to this accepted prompt, never earlier turns.
-            Vec::new()
-        } else {
-            turn.prompt
-                .iter()
-                .cloned()
-                .map(|content| {
-                    serde_json::json!({
-                        "sessionUpdate": "user_message_chunk",
-                        "content": content,
-                        "_meta": {
-                            "attyd": {
-                                "turnOperationId": turn.operation_id,
-                            }
-                        },
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
-        suffix.extend(turn.updates.iter().map(|update| (**update).clone()));
-        let snapshot = self
-            .history
-            .append_committed_updates(&SessionKey::new(session_id, incarnation), &suffix)?;
-        let session = self
-            .sessions
-            .get_mut(session_id)
-            .map(|entry| &mut entry.state)
-            .expect("session was validated above");
-        session.history_committed(
-            snapshot.revision().to_string(),
-            snapshot.updates().len(),
-            false,
-        );
-        self.overlay_bytes = self.overlay_bytes.saturating_sub(active_overlay_bytes);
-        Ok(snapshot)
-    }
-
-    pub(crate) fn view(
-        &mut self,
-        session_id: &str,
-        incarnation: u64,
-    ) -> Result<SessionView, MirrorError> {
-        let session = SessionHistoryView::from(self.require_state(session_id, incarnation)?);
-        let baseline = self
-            .history
-            .snapshot(&SessionKey::new(session_id, incarnation))
-            .ok_or(MirrorError::WrongPhase)?;
-        Ok(SessionView { session, baseline })
+            .is_none_or(|turn| turn.operation_id != operation_id || turn.terminal.is_none())
+        {
+            return Err(MirrorError::OperationMismatch);
+        }
+        session.history_settled();
+        Ok(())
     }
 
     pub(crate) fn state(&self, session_id: &str) -> Option<&MirrorSessionState> {
-        self.sessions.get(session_id).map(|entry| &entry.state)
+        self.sessions.get(session_id).map(|entry| &*entry.state)
     }
 
     pub(crate) fn iter_states(&self) -> impl Iterator<Item = &MirrorSessionState> {
-        self.sessions.values().map(|entry| &entry.state)
+        self.sessions.values().map(|entry| &*entry.state)
     }
 
     pub(crate) fn can_begin(
         &self,
         session_id: &str,
-        incarnation: u64,
         admission: SessionAdmission,
     ) -> Result<(), MirrorError> {
-        self.require_state(session_id, incarnation)?
-            .can_begin(admission)
+        self.require_state(session_id)?.can_begin(admission)
     }
 
     pub(crate) fn begin_exclusive(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         kind: SessionOperationKind,
         operation_id: impl Into<String>,
     ) -> Result<(), MirrorError> {
         let operation_id = operation_id.into();
-        self.require_state(session_id, incarnation)?;
+        self.require_state(session_id)?;
         if self.operation_in_use(&operation_id) {
             return Err(MirrorError::OperationMismatch);
         }
-        self.require_state_mut(session_id, incarnation)?
+        self.require_state_mut(session_id)?
             .begin_exclusive(kind, operation_id)
     }
 
     pub(crate) fn settle_exclusive(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         kind: SessionAdmission,
         operation_id: &str,
     ) -> Result<(), MirrorError> {
-        self.require_state_mut(session_id, incarnation)?
+        self.require_state_mut(session_id)?
             .settle_exclusive(kind, operation_id)
     }
 
-    pub(crate) fn load_attempt(&self, session_id: &str, incarnation: u64) -> Option<&str> {
-        let session = self.require_state(session_id, incarnation).ok()?;
+    pub(crate) fn load_attempt(&self, session_id: &str) -> Option<&str> {
+        let session = self.require_state(session_id).ok()?;
         session.load_attempt.as_deref()
     }
 
-    pub(crate) fn active_operation_id(&self, session_id: &str, incarnation: u64) -> Option<&str> {
-        let session = self.require_state(session_id, incarnation).ok()?;
+    pub(crate) fn active_operation_id(&self, session_id: &str) -> Option<&str> {
+        let session = self.require_state(session_id).ok()?;
         session
             .active_turn
             .as_ref()
             .map(|turn| turn.operation_id.as_str())
     }
 
-    pub(crate) fn touch(&mut self, session_id: &str, incarnation: u64) -> Result<u64, MirrorError> {
-        let session = self.require_state_mut(session_id, incarnation)?;
-        session.view_revision = next_revision(session.view_revision);
-        Ok(session.view_revision)
-    }
-
     #[cfg(test)]
     pub(crate) fn abort_turn(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
     ) -> Result<(), MirrorError> {
-        let session = self.require_state_mut(session_id, incarnation)?;
-        let old_bytes = session.active_overlay_bytes;
-        session.abort_turn(operation_id)?;
-        self.overlay_bytes = self.overlay_bytes.saturating_sub(old_bytes);
-        Ok(())
+        self.require_state_mut(session_id)?.abort_turn(operation_id)
     }
 
     pub(crate) fn block_turn(
         &mut self,
         session_id: &str,
-        incarnation: u64,
         operation_id: &str,
         message: impl Into<String>,
     ) -> Result<(), MirrorError> {
-        self.require_state_mut(session_id, incarnation)?
+        self.require_state_mut(session_id)?
             .block_turn(operation_id, message)
     }
 
-    pub(crate) fn view_value(
-        &mut self,
-        session_id: &str,
-        incarnation: u64,
-    ) -> Result<Value, MirrorError> {
-        let view = self.view(session_id, incarnation)?;
-        let digest = view
-            .baseline
-            .digest()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        Ok(serde_json::json!({
-            "bridgeEpoch": self.epoch,
-            "session": view.session,
-            "terminals": self.retained_terminals.get(&SessionKey::new(session_id, incarnation)).cloned().unwrap_or_default(),
-            "baseline": {
-                "revision": view.baseline.revision(),
-                "updates": view.baseline.updates(),
-                "bytes": view.baseline.bytes(),
-                "digest": digest,
-            }
-        }))
-    }
-
-    pub(crate) fn remove(&mut self, session_id: &str, incarnation: u64) {
-        self.clear_history_for_replacement(session_id, incarnation);
+    pub(crate) fn remove(&mut self, session_id: &str) {
+        self.clear_history_for_replacement(session_id);
         if self.sessions.get(session_id).is_some_and(|entry| {
             let session = &entry.state;
-            session.incarnation == incarnation
-                && session.live.is_none()
+            session.live.is_none()
                 && session.operation.is_none()
                 && entry.resources.materialization.is_none()
         }) {
-            self.retire_entry(session_id, incarnation, "session was removed");
+            self.retire_entry(session_id);
         }
     }
 
-    /// Releases this incarnation's baseline, load candidate, overlay, and retained
-    /// terminal output. Live lifecycle and the operation owner remain available
-    /// until their own transition completes; a stale cleanup cannot touch a new
-    /// incarnation. Runtime replacement calls this before installing its entry.
-    pub(crate) fn clear_history_for_replacement(&mut self, session_id: &str, incarnation: u64) {
-        if self
-            .sessions
-            .get(session_id)
-            .is_none_or(|entry| entry.state.incarnation != incarnation)
-        {
-            return;
-        }
-        let session = self
+    /// Releases the session's load candidate and turn. Live lifecycle
+    /// and the operation owner remain available until their own transition
+    /// completes. Runtime replacement calls this before installing its entry.
+    pub(crate) fn clear_history_for_replacement(&mut self, session_id: &str) {
+        let Some(session) = self
             .sessions
             .get_mut(session_id)
-            .map(|entry| &mut entry.state)
-            .expect("validated session");
-        self.overlay_bytes = self
-            .overlay_bytes
-            .saturating_sub(session.active_overlay_bytes);
-        let mut cleared = MirrorSessionState::cold(session_id, incarnation);
+            .map(|entry| &mut *entry.state)
+        else {
+            return;
+        };
+        let mut cleared = MirrorSessionState::cold(session_id);
         cleared.live = session.live.take();
         cleared.operation = session.operation.take();
-        cleared.view_revision = next_revision(session.view_revision);
         *session = cleared;
-        self.remove_retained_terminals(&SessionKey::new(session_id, incarnation));
-        self.history
-            .remove(&SessionKey::new(session_id, incarnation));
+        self.history.remove(session_id);
     }
 
-    fn remove_retained_terminals(&mut self, key: &SessionKey) {
-        if let Some(terminals) = self.retained_terminals.remove(key) {
-            for terminal in terminals.values() {
-                self.retained_terminal_bytes = self
-                    .retained_terminal_bytes
-                    .saturating_sub(serialized_len(terminal));
-            }
+    /// The session's load `attempt_id` is in flight.
+    fn require_load(&self, session_id: &str, attempt_id: &str) -> Result<(), MirrorError> {
+        let session = self.require_state(session_id)?;
+        if session.load_attempt.as_deref() != Some(attempt_id)
+            || !matches!(
+                session.phase,
+                MirrorPhase::Loading | MirrorPhase::Reconciling
+            )
+        {
+            return Err(MirrorError::OperationMismatch);
         }
+        Ok(())
     }
 
-    fn prune_retained_terminals(&mut self, key: &SessionKey, updates: &[Value]) {
-        if let Some(terminals) = self.retained_terminals.get_mut(key) {
-            terminals.retain(|terminal_id, terminal| {
-                if updates
-                    .iter()
-                    .any(|update| references_terminal(update, terminal_id))
-                {
-                    true
-                } else {
-                    self.retained_terminal_bytes = self
-                        .retained_terminal_bytes
-                        .saturating_sub(serialized_len(terminal));
-                    false
-                }
-            });
-        }
-    }
-
-    fn require_state(
-        &self,
-        session_id: &str,
-        incarnation: u64,
-    ) -> Result<&MirrorSessionState, MirrorError> {
-        let session = self
-            .sessions
+    fn require_state(&self, session_id: &str) -> Result<&MirrorSessionState, MirrorError> {
+        self.sessions
             .get(session_id)
-            .map(|entry| &entry.state)
-            .ok_or(MirrorError::UnknownSession)?;
-        if session.incarnation != incarnation {
-            return Err(MirrorError::StaleIncarnation);
-        }
-        Ok(session)
+            .map(|entry| &*entry.state)
+            .ok_or(MirrorError::UnknownSession)
     }
 
     fn require_state_mut(
         &mut self,
         session_id: &str,
-        incarnation: u64,
     ) -> Result<&mut MirrorSessionState, MirrorError> {
-        let session = self
-            .sessions
+        self.sessions
             .get_mut(session_id)
-            .map(|entry| &mut entry.state)
-            .ok_or(MirrorError::UnknownSession)?;
-        if session.incarnation != incarnation {
-            return Err(MirrorError::StaleIncarnation);
-        }
-        Ok(session)
+            .map(|entry| &mut *entry.state)
+            .ok_or(MirrorError::UnknownSession)
     }
-}
-
-fn serialized_len(value: &impl Serialize) -> usize {
-    serde_json::to_vec(value).map_or(usize::MAX, |value| value.len())
-}
-
-fn next_revision(current: u64) -> u64 {
-    current.wrapping_add(1).max(1)
-}
-
-fn references_terminal(update: &Value, terminal_id: &str) -> bool {
-    update
-        .get("content")
-        .and_then(Value::as_array)
-        .is_some_and(|content| {
-            content.iter().any(|item| {
-                item.get("type").and_then(Value::as_str) == Some("terminal")
-                    && item.get("terminalId").and_then(Value::as_str) == Some(terminal_id)
-            })
-        })
-}
-
-fn replay_suffix_starts_with_prompt<T: Borrow<Value>>(updates: &[T], prompt: &[Value]) -> bool {
-    let replay_prompt = updates
-        .iter()
-        .take_while(|update| {
-            (*update)
-                .borrow()
-                .get("sessionUpdate")
-                .and_then(Value::as_str)
-                == Some("user_message_chunk")
-        })
-        .filter_map(|update| Borrow::<Value>::borrow(update).get("content").cloned())
-        .collect::<Vec<_>>();
-    normalize_prompt_blocks(&replay_prompt) == normalize_prompt_blocks(prompt)
-}
-
-fn history_prefix_end(candidate: &[Value], prior: &[Value]) -> Option<usize> {
-    // IDs/chunk boundaries may change on load. Normalize only this comparison;
-    // never discard identities from the snapshot installed for the browser.
-    let prior = normalize_history_updates(
-        &prior
-            .iter()
-            .map(history_update_identity)
-            .collect::<Vec<_>>(),
-    )
-    .ok()?;
-    if prior.is_empty() {
-        return Some(0);
-    }
-    let mut prefix = Vec::new();
-    for (index, update) in candidate.iter().enumerate() {
-        prefix = fold_history_update(&prefix, &history_update_identity(update)).ok()?;
-        if prefix == prior {
-            return Some(index + 1);
-        }
-    }
-    None
-}
-
-fn replay_contains_completed_turn<T: Borrow<Value>>(replay: &[Value], live_updates: &[T]) -> bool {
-    fn durable(update: &Value) -> bool {
-        matches!(
-            update.get("sessionUpdate").and_then(Value::as_str),
-            Some("agent_message_chunk" | "tool_call" | "tool_call_update")
-        )
-    }
-
-    let replay = replay
-        .iter()
-        .filter(|update| durable(update))
-        .map(history_update_identity)
-        .collect::<Vec<_>>();
-    let live = live_updates
-        .iter()
-        .map(Borrow::borrow)
-        .filter(|update| durable(update))
-        .map(history_update_identity)
-        .collect::<Vec<_>>();
-    let Ok(replay) = normalize_history_updates(&replay) else {
-        return false;
-    };
-    let Ok(live) = normalize_history_updates(&live) else {
-        return false;
-    };
-    let replay = replay
-        .iter()
-        .map(history_update_identity)
-        .collect::<Vec<_>>();
-    let live = live.iter().map(history_update_identity).collect::<Vec<_>>();
-    let mut replay = replay.iter();
-    live.iter()
-        .all(|expected| replay.by_ref().any(|candidate| candidate == expected))
-}
-
-fn history_update_identity(update: &Value) -> Value {
-    let mut update = update.clone();
-    if let Some(update) = update.as_object_mut() {
-        // ACP message IDs correlate streamed chunks within one connection. They are
-        // optional and are not a durable history identity across session/load.
-        update.remove("messageId");
-    }
-    update
-}
-
-fn normalize_prompt_blocks(blocks: &[Value]) -> Vec<Value> {
-    let mut normalized: Vec<Value> = Vec::with_capacity(blocks.len());
-    for block in blocks {
-        let Some(text) = block
-            .get("text")
-            .and_then(Value::as_str)
-            .filter(|_| block.get("type").and_then(Value::as_str) == Some("text"))
-        else {
-            normalized.push(block.clone());
-            continue;
-        };
-        if let Some(previous) = normalized.last_mut()
-            && previous.get("type").and_then(Value::as_str) == Some("text")
-            && {
-                let mut shape = block.clone();
-                shape["text"] = Value::Null;
-                let mut previous_shape = previous.clone();
-                previous_shape["text"] = Value::Null;
-                shape == previous_shape
-            }
-        {
-            let previous_text = previous.get("text").and_then(Value::as_str).unwrap_or("");
-            previous["text"] = Value::String(format!("{previous_text}{text}"));
-        } else {
-            normalized.push(block.clone());
-        }
-    }
-    normalized
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::timeline::History;
     use crate::runtime_state::SessionOperationKind;
     use serde_json::json;
 
     #[test]
     fn history_registration_preserves_the_live_attachment_and_its_owner() {
         let mut registry = mirror();
-        registry.register_cold("known", 40);
-        let incarnation = registry
+        registry.register_cold("known");
+        registry
             .start_attachment(
                 "epoch",
                 "session",
@@ -947,38 +495,31 @@ mod tests {
                 SessionOperationKind::Load,
             )
             .unwrap();
-        assert_eq!(incarnation, 41);
         let live = registry.session("session").unwrap().clone();
 
         for ready in [false, true] {
             if ready {
-                registry.register_new("session", incarnation);
+                registry.register_new("session");
             } else {
-                registry.register_cold("session", incarnation);
+                registry.register_cold("session");
             }
             assert_eq!(registry.session("session"), Some(live.clone()));
             let state = registry.state("session").unwrap();
             assert_eq!(state.live.as_ref().unwrap().lifecycle, live.lifecycle);
             assert_eq!(state.operation.as_ref().unwrap().operation_id, "load");
             assert_eq!(
-                registry.can_begin("session", incarnation, SessionAdmission::Prompt),
+                registry.can_begin("session", SessionAdmission::Prompt),
                 Err(MirrorError::WrongPhase)
-            );
-            assert!(
-                registry.view_value("session", incarnation).unwrap()["session"]
-                    .get("live")
-                    .is_none()
             );
         }
         assert_eq!(registry.sessions.len(), 2);
-        assert_eq!(registry.snapshot().sessions.len(), 1);
-        assert_eq!(registry.history.stats().snapshots, 2);
+        assert_eq!(registry.live_snapshot().sessions.len(), 1);
     }
 
     #[test]
     fn history_removal_preserves_live_state_and_the_cleanup_owner() {
         let mut registry = mirror();
-        let incarnation = registry
+        registry
             .open_new_with_replay(
                 "epoch",
                 "session",
@@ -987,15 +528,14 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        registry.register_new("session", incarnation);
+        registry.register_new("session");
         registry
-            .begin_exclusive("session", incarnation, SessionOperationKind::Close, "close")
+            .begin_exclusive("session", SessionOperationKind::Close, "close")
             .unwrap();
         registry
             .start_operation(
                 "epoch",
                 "session",
-                incarnation,
                 "close",
                 SessionOperationKind::Close,
                 "closing",
@@ -1003,26 +543,12 @@ mod tests {
             .unwrap();
         let live = registry.session("session").unwrap().clone();
 
-        registry.remove("session", incarnation);
+        registry.remove("session");
 
         assert_eq!(registry.session("session"), Some(live.clone()));
-        assert!(
-            registry
-                .state("session")
-                .unwrap()
-                .history_revision
-                .is_none()
-        );
-        assert!(
-            registry
-                .history
-                .peek(&SessionKey::new("session", incarnation))
-                .is_none()
-        );
-        registry
-            .close_session("epoch", "session", incarnation, "close")
-            .unwrap();
-        registry.remove("session", incarnation);
+        assert_eq!(registry.state("session").unwrap().history, None);
+        registry.close_session("epoch", "session", "close").unwrap();
+        registry.remove("session");
         assert!(registry.session("session").is_none());
         assert_eq!(
             registry
@@ -1036,63 +562,27 @@ mod tests {
         );
 
         registry
-            .finish_session_cleanup("session", incarnation, SessionAdmission::Close, "close")
+            .finish_session_cleanup("session", SessionAdmission::Close, "close")
             .unwrap();
-        registry.remove("session", incarnation);
+        registry.remove("session");
         assert!(registry.state("session").is_none());
-        assert!(registry.snapshot().sessions.is_empty());
+        assert!(registry.live_snapshot().sessions.is_empty());
     }
 
     #[test]
-    fn history_replacement_releases_every_allocation_without_retiring_the_live_owner() {
+    fn history_replacement_releases_the_turn_and_load_without_retiring_the_live_owner() {
         let mut registry = mirror();
-        let incarnation = registry
+        registry
             .open_new_with_replay("epoch", "session", "/workspace", json!({}), vec![])
             .unwrap();
-        registry.register_new("session", incarnation);
-        registry
-            .append_session_update(
-                "session",
-                incarnation,
-                json!({
-                    "sessionUpdate": "tool_call", "toolCallId": "tool", "title": "run",
-                    "content": [{ "type": "terminal", "terminalId": "terminal" }],
-                }),
-            )
+        registry.register_new("session");
+        let operation_id = registry
+            .start_turn("session", "intent", text_prompt("next"))
             .unwrap();
-        registry
-            .retain_terminal_output(
-                "session",
-                incarnation,
-                "terminal",
-                &json!({
-                    "output": "retained output", "released": true,
-                }),
-            )
-            .unwrap();
-        let revision = registry
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-        let TurnAdmission::Accepted { operation_id } = registry
-            .start_turn(
-                "session",
-                incarnation,
-                &revision,
-                "intent",
-                text_prompt("next"),
-            )
-            .unwrap()
-        else {
-            panic!("turn must be admitted");
-        };
         registry
             .complete_prompt(
                 "epoch",
                 "session",
-                incarnation,
                 "intent",
                 json!({ "stopReason": "end_turn" }),
             )
@@ -1100,146 +590,62 @@ mod tests {
         registry
             .complete_turn(
                 "session",
-                incarnation,
                 &operation_id,
                 json!({ "stopReason": "end_turn" }),
             )
             .unwrap();
+        registry.begin_load("session", "candidate").unwrap();
         registry
-            .begin_load("session", incarnation, "candidate")
+            .append_load_update("session", "candidate", user_update("candidate payload"))
             .unwrap();
-        registry
-            .append_load_update(
-                "session",
-                incarnation,
-                "candidate",
-                user_update("candidate payload"),
-            )
-            .unwrap();
-        let old_key = SessionKey::new("session", incarnation);
-        assert!(registry.history.stats().snapshot_bytes > 0);
-        assert!(registry.history.stats().candidate_bytes > 0);
-        assert!(registry.overlay_bytes > 0);
-        assert!(registry.retained_terminal_bytes > 0);
+        assert_eq!(registry.history.candidates(), 1);
 
         let live = registry.live("session").unwrap().clone();
-        registry.clear_history_for_replacement("session", incarnation);
+        registry.clear_history_for_replacement("session");
 
-        assert!(registry.history.peek(&old_key).is_none());
-        assert_eq!(registry.history.stats().candidates, 0);
-        assert_eq!(registry.history.stats().snapshot_bytes, 0);
-        assert_eq!(registry.history.stats().candidate_bytes, 0);
-        assert_eq!(registry.overlay_bytes, 0);
-        assert_eq!(registry.retained_terminal_bytes, 0);
-        assert!(registry.retained_terminals.is_empty());
-        assert_eq!(registry.state("session").unwrap().incarnation, incarnation);
+        assert_eq!(registry.history.candidates(), 0);
+        let state = registry.state("session").unwrap();
         assert_eq!(registry.live("session"), Some(&live));
-        assert!(registry.state("session").unwrap().active_turn.is_none());
-        assert!(registry.state("session").unwrap().load_attempt.is_none());
-        assert!(registry.state("session").unwrap().load_origin.is_none());
-        registry.clear_history_for_replacement("session", incarnation + 1);
+        assert!(state.active_turn.is_none());
+        assert!(state.load_attempt.is_none());
+        assert!(state.load_origin.is_none());
+        assert_eq!(state.history, None);
+        registry.clear_history_for_replacement("session");
         assert_eq!(registry.live("session"), Some(&live));
     }
 
     #[test]
-    fn session_updates_preserve_reconciling_load_and_incarnation_boundaries() {
+    fn session_updates_preserve_reconciling_load_boundaries() {
         let mut mirror = mirror();
-        mirror.register_new("session", 1);
-        let revision = mirror
-            .view("session", 1)
-            .unwrap()
-            .baseline
-            .revision()
-            .to_string();
-        let TurnAdmission::Accepted { operation_id } = mirror
-            .start_turn("session", 1, &revision, "intent", text_prompt("Run"))
-            .unwrap()
-        else {
-            panic!("new intent")
-        };
-        mirror.append_turn_update("session", 1, &operation_id, json!({ "sessionUpdate": "tool_call", "toolCallId": "tool", "title": "Run", "status": "in_progress" })).unwrap();
+        mirror.register_new("session");
+        let operation_id = mirror
+            .start_turn("session", "intent", text_prompt("Run"))
+            .unwrap();
+        mirror.append_turn_update("session", &operation_id, json!({ "sessionUpdate": "tool_call", "toolCallId": "tool", "title": "Run", "status": "in_progress" })).unwrap();
         mirror
             .complete_turn(
                 "session",
-                1,
                 &operation_id,
                 json!({ "stopReason": "cancelled" }),
             )
             .unwrap();
-        mirror.append_session_update("session", 1, json!({ "sessionUpdate": "tool_call_update", "toolCallId": "tool", "status": "completed" })).unwrap();
-        let reconciling = mirror.view("session", 1).unwrap();
-        assert!(reconciling.baseline.updates().is_empty());
-        assert_eq!(
-            reconciling.session.active_turn.unwrap().terminal,
-            Some(json!({ "stopReason": "cancelled" }))
-        );
-        let baseline = mirror
-            .commit_completed_turn_from_memory("session", 1, &operation_id)
+        mirror.append_session_update("session", json!({ "sessionUpdate": "tool_call_update", "toolCallId": "tool", "status": "completed" })).unwrap();
+        let turn = mirror
+            .state("session")
+            .unwrap()
+            .active_turn
+            .clone()
             .unwrap();
-        assert_eq!(baseline.updates()[1]["status"], "completed");
-        mirror.begin_load("session", 1, "load").unwrap();
+        assert_eq!(turn.terminal, Some(json!({ "stopReason": "cancelled" })));
+        assert_eq!(turn.updates[0]["status"], "completed");
+        mirror
+            .commit_completed_turn("session", &operation_id)
+            .unwrap();
+        assert_eq!(mirror.state("session").unwrap().phase, MirrorPhase::Ready);
+        mirror.begin_load("session", "load").unwrap();
         assert_eq!(
-            mirror.append_session_update("session", 1, json!({})),
+            mirror.append_session_update("session", json!({})),
             Err(MirrorError::WrongPhase)
-        );
-        assert_eq!(
-            mirror.append_session_update("session", 2, json!({})),
-            Err(MirrorError::StaleIncarnation)
-        );
-        assert_eq!(
-            mirror.view("session", 1).unwrap().baseline.revision(),
-            baseline.revision()
-        );
-    }
-
-    #[test]
-    fn completed_turn_uses_agent_prompt_echo_once_and_keeps_its_identity() {
-        let mut mirror = mirror();
-        mirror.register_new("session", 1);
-        for intent in ["first", "second"] {
-            let revision = mirror
-                .view("session", 1)
-                .unwrap()
-                .baseline
-                .revision()
-                .to_string();
-            let prompt = vec![
-                json!({ "type": "text", "text": "repeat" }),
-                json!({ "type": "resource_link", "uri": "file:///file", "name": "file" }),
-            ];
-            let TurnAdmission::Accepted { operation_id } = mirror
-                .start_turn("session", 1, &revision, intent, prompt.clone())
-                .unwrap()
-            else {
-                panic!("new intent")
-            };
-            for content in prompt {
-                mirror.append_turn_update("session", 1, &operation_id, json!({ "sessionUpdate": "user_message_chunk", "messageId": intent, "content": content })).unwrap();
-            }
-            mirror.append_turn_update("session", 1, &operation_id, json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "done" } })).unwrap();
-            mirror
-                .complete_turn(
-                    "session",
-                    1,
-                    &operation_id,
-                    json!({ "stopReason": "end_turn" }),
-                )
-                .unwrap();
-            mirror
-                .commit_completed_turn_from_memory("session", 1, &operation_id)
-                .unwrap();
-        }
-        let view = mirror.view("session", 1).unwrap();
-        assert_eq!(view.baseline.updates().len(), 6);
-        assert_eq!(view.baseline.updates()[0]["messageId"], "first");
-        assert_eq!(view.baseline.updates()[3]["messageId"], "second");
-        assert_eq!(
-            view.session
-                .turn_outcomes
-                .iter()
-                .map(|outcome| outcome.after_update)
-                .collect::<Vec<_>>(),
-            vec![3, 6]
         );
     }
 
@@ -1247,22 +653,24 @@ mod tests {
         SessionMirror::new("epoch")
     }
 
-    fn load_initial(mirror: &mut SessionMirror, session_id: &str, incarnation: u64) {
-        mirror.register_cold(session_id, incarnation);
+    fn load_initial(mirror: &mut SessionMirror, session_id: &str) {
+        mirror.register_cold(session_id);
+        mirror.begin_load(session_id, "initial").unwrap();
         mirror
-            .begin_load(session_id, incarnation, "initial")
+            .append_load_update(session_id, "initial", user_update("old"))
             .unwrap();
         mirror
             .append_load_update(
                 session_id,
-                incarnation,
                 "initial",
-                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "old" } }),
+                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "old reply" } }),
             )
             .unwrap();
-        mirror
-            .commit_load(session_id, incarnation, "initial")
-            .unwrap();
+        mirror.commit_load(session_id, "initial").unwrap();
+    }
+
+    fn session_history(mirror: &SessionMirror) -> Option<History> {
+        mirror.state("session").unwrap().history
     }
 
     fn text_prompt(text: &str) -> Vec<Value> {
@@ -1276,44 +684,629 @@ mod tests {
         })
     }
 
-    #[test]
-    fn prompt_terminal_retains_overlay_until_authoritative_load_commits() {
-        let mut mirror = mirror();
-        load_initial(&mut mirror, "session", 1);
-        let revision = mirror
+    fn timeline_entries(mirror: &SessionMirror) -> Value {
+        let timeline = mirror
             .state("session")
             .unwrap()
-            .history_revision
-            .clone()
+            .timeline
+            .as_ref()
+            .expect("the timeline is known");
+        serde_json::to_value(timeline.entries()).unwrap()
+    }
+
+    fn agent_update(text: &str, message_id: &str) -> Value {
+        json!({
+            "sessionUpdate": "agent_message_chunk", "messageId": message_id,
+            "content": { "type": "text", "text": text }
+        })
+    }
+
+    fn epoch(mirror: &SessionMirror, session_id: &str) -> Option<String> {
+        mirror.state(session_id).unwrap().timeline_epoch.clone()
+    }
+
+    #[test]
+    fn a_timeline_has_an_epoch_that_a_cold_session_lacks_and_each_new_session_has_its_own() {
+        let mut mirror = mirror();
+        mirror.register_cold("cold");
+        mirror.register_new("a");
+        mirror.register_new("b");
+        assert_eq!(epoch(&mirror, "cold"), None);
+        let (a, b) = (epoch(&mirror, "a").unwrap(), epoch(&mirror, "b").unwrap());
+        assert_eq!(a.len(), 22, "128 random bits in unpadded base64url");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn live_updates_keep_the_epoch_and_a_load_or_a_resume_gives_the_timeline_a_new_one() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        let loaded = epoch(&mirror, "session").unwrap();
+
+        // Prompts, updates and idle updates grow the timeline within its epoch.
+        let operation = mirror
+            .start_turn("session", "intent", text_prompt("next"))
             .unwrap();
-        let operation = match mirror
-            .start_turn(
+        mirror
+            .append_turn_update("session", &operation, agent_update("a", "m"))
+            .unwrap();
+        mirror
+            .complete_turn("session", &operation, json!({ "stopReason": "end_turn" }))
+            .unwrap();
+        mirror
+            .append_session_update("session", agent_update("late", "m"))
+            .unwrap();
+        mirror.commit_completed_turn("session", &operation).unwrap();
+        assert_eq!(epoch(&mirror, "session"), Some(loaded.clone()));
+
+        // A failed load replaces nothing.
+        mirror.begin_load("session", "failing").unwrap();
+        mirror.fail_load("session", "failing", "boom", true).unwrap();
+        assert_eq!(epoch(&mirror, "session"), Some(loaded.clone()));
+
+        // A load that commits replaces the timeline: another epoch.
+        mirror.begin_load("session", "again").unwrap();
+        mirror.commit_load("session", "again").unwrap();
+        let reloaded = epoch(&mirror, "session").unwrap();
+        assert_ne!(reloaded, loaded);
+
+        // A resume of a session whose history is unknown adopts a timeline.
+        mirror.register_cold("resumed");
+        mirror.begin_load("resumed", "resume").unwrap();
+        mirror.commit_attachment_cache("resumed", "resume").unwrap();
+        let adopted = epoch(&mirror, "resumed").unwrap();
+        // A second resume keeps the timeline it already has, and so its epoch.
+        mirror.begin_load("resumed", "again").unwrap();
+        mirror.commit_attachment_cache("resumed", "again").unwrap();
+        assert_eq!(epoch(&mirror, "resumed"), Some(adopted));
+    }
+
+    #[test]
+    fn going_on_with_given_context_gives_an_epoch_and_a_known_timeline_keeps_its_own() {
+        let mut mirror = mirror();
+        mirror.register_cold("cold");
+        mirror.use_cached_history("cold").unwrap();
+        assert!(epoch(&mirror, "cold").is_some());
+
+        mirror.register_new("new");
+        let before = epoch(&mirror, "new");
+        mirror.use_cached_history("new").unwrap();
+        assert_eq!(epoch(&mirror, "new"), before);
+    }
+
+    #[test]
+    fn a_new_session_has_an_empty_known_timeline_and_a_cold_one_has_none() {
+        let mut mirror = mirror();
+        mirror.register_cold("cold");
+        mirror.register_new("new");
+        assert!(mirror.state("cold").unwrap().timeline.is_none());
+        let new = mirror.state("new").unwrap().timeline.as_ref().unwrap();
+        assert!(new.entries().is_empty());
+    }
+
+    fn history(mirror: &SessionMirror, session_id: &str) -> Option<History> {
+        mirror.state(session_id).unwrap().history
+    }
+
+    #[test]
+    fn history_is_unknown_for_a_cold_session_and_complete_for_a_new_one() {
+        let mut mirror = mirror();
+        mirror.register_cold("cold");
+        mirror.register_new("new");
+        assert_eq!(history(&mirror, "cold"), None);
+        assert_eq!(history(&mirror, "new"), Some(History::Complete));
+    }
+
+    #[test]
+    fn a_successful_empty_load_is_complete_not_unknown() {
+        let mut mirror = mirror();
+        mirror.register_cold("session");
+        mirror.begin_load("session", "load").unwrap();
+        assert_eq!(history(&mirror, "session"), None);
+        mirror.commit_load("session", "load").unwrap();
+        assert_eq!(history(&mirror, "session"), Some(History::Complete));
+        assert!(timeline_entries(&mirror).as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_resume_without_a_replay_gives_partial_history_and_a_load_makes_it_complete() {
+        let mut mirror = mirror();
+        mirror.register_cold("session");
+        mirror.begin_load("session", "resume").unwrap();
+        mirror
+            .append_load_update("session", "resume", user_update("cached"))
+            .unwrap();
+        mirror.commit_attachment_cache("session", "resume").unwrap();
+        assert_eq!(history(&mirror, "session"), Some(History::Partial));
+
+        // A second resume keeps the status of the timeline it already has.
+        mirror.begin_load("session", "again").unwrap();
+        mirror.commit_attachment_cache("session", "again").unwrap();
+        assert_eq!(history(&mirror, "session"), Some(History::Partial));
+
+        mirror.begin_load("session", "load").unwrap();
+        mirror.commit_load("session", "load").unwrap();
+        assert_eq!(history(&mirror, "session"), Some(History::Complete));
+    }
+
+    #[test]
+    fn going_on_with_the_context_the_agent_gave_is_partial_and_keeps_a_known_status() {
+        let mut mirror = mirror();
+        mirror.register_cold("cold");
+        mirror.use_cached_history("cold").unwrap();
+        assert_eq!(history(&mirror, "cold"), Some(History::Partial));
+        assert!(mirror.state("cold").unwrap().timeline.is_some());
+
+        mirror.register_new("new");
+        mirror.use_cached_history("new").unwrap();
+        assert_eq!(history(&mirror, "new"), Some(History::Complete));
+    }
+
+    #[test]
+    fn a_load_reduces_its_replay_as_received_into_the_timeline() {
+        let mut mirror = mirror();
+        mirror.register_cold("session");
+        mirror.begin_load("session", "load").unwrap();
+        for update in [
+            agent_update("first", "a"),
+            agent_update("second", "b"),
+            json!({ "sessionUpdate": "tool_call", "toolCallId": "tool", "title": "Run" }),
+            user_update("next turn"),
+            json!({ "sessionUpdate": "tool_call_update", "toolCallId": "tool", "status": "completed" }),
+        ] {
+            mirror.append_load_update("session", "load", update).unwrap();
+        }
+        // The timeline is the candidate's until the load commits.
+        assert!(mirror.state("session").unwrap().timeline.is_none());
+        mirror.commit_load("session", "load").unwrap();
+        assert_eq!(
+            timeline_entries(&mirror),
+            json!([
+                { "kind": "message", "role": "agent", "messageId": "a",
+                  "chunks": [{ "content": { "type": "text", "text": "first" } }] },
+                { "kind": "message", "role": "agent", "messageId": "b",
+                  "chunks": [{ "content": { "type": "text", "text": "second" } }] },
+                { "kind": "tool", "call": { "toolCallId": "tool", "title": "Run", "kind": "other",
+                  "status": "completed", "content": [], "locations": [] } },
+                { "kind": "message", "role": "user",
+                  "chunks": [{ "content": { "type": "text", "text": "next turn" } }] },
+            ])
+        );
+    }
+
+    #[test]
+    fn a_second_load_replaces_the_timeline_and_a_failed_one_keeps_it() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        let first = mirror.state("session").unwrap().timeline.clone().unwrap();
+
+        mirror.begin_load("session", "failing").unwrap();
+        mirror
+            .append_load_update("session", "failing", agent_update("partial", "x"))
+            .unwrap();
+        mirror
+            .fail_load("session", "failing", "boom", true)
+            .unwrap();
+        let kept = mirror.state("session").unwrap().timeline.clone().unwrap();
+        assert!(Arc::ptr_eq(&first, &kept), "a failed load changes nothing");
+
+        mirror.begin_load("session", "again").unwrap();
+        mirror
+            .append_load_update("session", "again", agent_update("new", "n"))
+            .unwrap();
+        mirror.commit_load("session", "again").unwrap();
+        assert_eq!(
+            timeline_entries(&mirror),
+            json!([{ "kind": "message", "role": "agent", "messageId": "n",
+                     "chunks": [{ "content": { "type": "text", "text": "new" } }] }])
+        );
+    }
+
+    #[test]
+    fn a_resume_gives_the_timeline_only_while_it_is_unknown() {
+        let mut mirror = mirror();
+        mirror.register_cold("session");
+        mirror.begin_load("session", "resume").unwrap();
+        mirror
+            .append_load_update("session", "resume", user_update("cached"))
+            .unwrap();
+        mirror.commit_attachment_cache("session", "resume").unwrap();
+        let adopted = mirror.state("session").unwrap().timeline.clone().unwrap();
+        assert_eq!(adopted.entries().len(), 1);
+
+        mirror.begin_load("session", "again").unwrap();
+        mirror
+            .append_load_update("session", "again", user_update("other"))
+            .unwrap();
+        mirror.commit_attachment_cache("session", "again").unwrap();
+        let kept = mirror.state("session").unwrap().timeline.clone().unwrap();
+        assert!(Arc::ptr_eq(&adopted, &kept), "a known timeline stays");
+    }
+
+    #[test]
+    fn a_committed_load_makes_the_history_complete() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        assert_eq!(session_history(&mirror), Some(History::Complete));
+        assert_eq!(timeline_entries(&mirror).as_array().unwrap().len(), 2);
+        assert_eq!(mirror.state("session").unwrap().phase, MirrorPhase::Ready);
+        assert_eq!(mirror.history.candidates(), 0);
+    }
+
+    fn text(text: &str) -> Value {
+        json!({ "type": "text", "text": text })
+    }
+
+    /// The entries from the start of the prompt `load_initial` leaves behind.
+    fn entries_from(mirror: &SessionMirror, from: usize) -> Value {
+        Value::Array(timeline_entries(mirror).as_array().unwrap()[from..].to_vec())
+    }
+
+    fn prompts(mirror: &SessionMirror) -> Value {
+        serde_json::to_value(
+            mirror
+                .state("session")
+                .unwrap()
+                .timeline
+                .as_ref()
+                .unwrap()
+                .prompts(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_started_prompt_is_a_user_entry_and_a_running_prompt() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        mirror
+            .start_turn("session", "intent", text_prompt("next"))
+            .unwrap();
+        assert_eq!(
+            entries_from(&mirror, 2),
+            json!([{ "kind": "message", "role": "user", "chunks": [{ "content": text("next") }] }])
+        );
+        assert_eq!(prompts(&mirror), json!([{ "entry": 2 }]));
+    }
+
+    #[test]
+    fn live_updates_are_reduced_as_received_and_the_response_ends_the_prompt() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        let operation = mirror
+            .start_turn("session", "intent", text_prompt("next"))
+            .unwrap();
+        for update in [
+            agent_update("Hel", "m1"),
+            agent_update("lo", "m1"),
+            json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Run" }),
+            agent_update(" again", "m1"),
+        ] {
+            mirror
+                .append_turn_update("session", &operation, update)
+                .unwrap();
+        }
+        mirror
+            .complete_turn("session", &operation, json!({ "stopReason": "end_turn" }))
+            .unwrap();
+        assert_eq!(
+            entries_from(&mirror, 2),
+            json!([
+                { "kind": "message", "role": "user", "chunks": [{ "content": text("next") }] },
+                { "kind": "message", "role": "agent", "messageId": "m1",
+                  "chunks": [{ "content": text("Hello") }] },
+                { "kind": "tool", "call": { "toolCallId": "t", "title": "Run", "kind": "other",
+                  "status": "pending", "content": [], "locations": [] } },
+                { "kind": "message", "role": "agent", "messageId": "m1",
+                  "chunks": [{ "content": text(" again") }] },
+            ])
+        );
+        assert_eq!(
+            prompts(&mirror),
+            json!([{ "entry": 2, "end": { "response": { "stopReason": "end_turn" } } }])
+        );
+    }
+
+    /// A prompt that streamed `partial` and then ended as `end` says.
+    fn prompt_with_partial_output(mirror: &mut SessionMirror) -> String {
+        load_initial(mirror, "session");
+        let operation = mirror
+            .start_turn("session", "intent", text_prompt("next"))
+            .unwrap();
+        mirror
+            .append_turn_update("session", &operation, agent_update("partial", "m"))
+            .unwrap();
+        operation
+    }
+
+    fn assert_partial_output_kept(mirror: &SessionMirror) {
+        assert_eq!(
+            entries_from(mirror, 3),
+            json!([{ "kind": "message", "role": "agent", "messageId": "m",
+                     "chunks": [{ "content": text("partial") }] }]),
+            "content the Agent sent is not withdrawn by how the prompt ended"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_stop_reason_is_a_response_and_keeps_the_content() {
+        let mut mirror = mirror();
+        let operation = prompt_with_partial_output(&mut mirror);
+        mirror
+            .complete_turn("session", &operation, json!({ "stopReason": "cancelled" }))
+            .unwrap();
+        assert_partial_output_kept(&mirror);
+        assert_eq!(
+            prompts(&mirror),
+            json!([{ "entry": 2, "end": { "response": { "stopReason": "cancelled" } } }])
+        );
+    }
+
+    #[test]
+    fn an_agent_error_is_the_prompts_end_and_keeps_the_content() {
+        let mut mirror = mirror();
+        let operation = prompt_with_partial_output(&mut mirror);
+        mirror
+            .complete_turn(
                 "session",
-                1,
-                &revision,
-                "intent",
-                vec![json!({ "type": "text", "text": "next" })],
+                &operation,
+                json!({ "error": { "code": -32603, "message": "boom" } }),
             )
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
+            .unwrap();
+        assert_partial_output_kept(&mirror);
+        assert_eq!(
+            prompts(&mirror),
+            json!([{ "entry": 2, "end": { "error": { "code": -32603, "message": "boom" } } }])
+        );
+    }
+
+    #[test]
+    fn an_invalid_response_is_recorded_as_an_error_not_as_success() {
+        let mut mirror = mirror();
+        let operation = prompt_with_partial_output(&mut mirror);
+        mirror
+            .complete_turn(
+                "session",
+                &operation,
+                json!({ "invalidPromptResponse": "stopReason is missing" }),
+            )
+            .unwrap();
+        assert_partial_output_kept(&mirror);
+        assert_eq!(
+            prompts(&mirror),
+            json!([{ "entry": 2, "end": { "error": { "invalidPromptResponse": "stopReason is missing" } } }])
+        );
+    }
+
+    #[test]
+    fn a_lost_answer_is_interrupted_never_an_invented_stop_reason() {
+        let mut mirror = mirror();
+        let operation = prompt_with_partial_output(&mut mirror);
+        mirror
+            .block_turn("session", &operation, "transport closed")
+            .unwrap();
+        assert_partial_output_kept(&mirror);
+        assert_eq!(
+            prompts(&mirror),
+            json!([{ "entry": 2, "end": { "interrupted": true } }])
+        );
+    }
+
+    #[test]
+    fn blocking_after_the_response_does_not_replace_the_recorded_end() {
+        let mut mirror = mirror();
+        let operation = prompt_with_partial_output(&mut mirror);
+        mirror
+            .complete_turn("session", &operation, json!({ "stopReason": "end_turn" }))
+            .unwrap();
+        mirror
+            .block_turn("session", &operation, "commit failed")
+            .unwrap();
+        assert_eq!(
+            prompts(&mirror),
+            json!([{ "entry": 2, "end": { "response": { "stopReason": "end_turn" } } }])
+        );
+    }
+
+    #[test]
+    fn an_update_between_prompts_is_reduced_into_the_timeline() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        assert_eq!(mirror.state("session").unwrap().phase, MirrorPhase::Ready);
+        // A thought is a different role from the last entry, so it starts one.
+        mirror
+            .append_session_update(
+                "session",
+                json!({ "sessionUpdate": "agent_thought_chunk", "messageId": "n",
+                        "content": text("unprompted") }),
+            )
+            .unwrap();
+        assert_eq!(
+            entries_from(&mirror, 2),
+            json!([{ "kind": "message", "role": "thought", "messageId": "n",
+                     "chunks": [{ "content": text("unprompted") }] }])
+        );
+        // The session is still idle and no prompt was invented for the update.
+        let state = mirror.state("session").unwrap();
+        assert_eq!(state.phase, MirrorPhase::Ready);
+        assert!(state.active_turn.is_none());
+        assert_eq!(prompts(&mirror), json!([]));
+    }
+
+    #[test]
+    fn a_late_tool_update_between_prompts_changes_its_entry_in_place() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        let operation = mirror
+            .start_turn("session", "intent", text_prompt("next"))
+            .unwrap();
         mirror
             .append_turn_update(
                 "session",
-                1,
+                &operation,
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Run" }),
+            )
+            .unwrap();
+        mirror
+            .complete_turn("session", &operation, json!({ "stopReason": "end_turn" }))
+            .unwrap();
+        mirror.commit_completed_turn("session", &operation).unwrap();
+        assert_eq!(mirror.state("session").unwrap().phase, MirrorPhase::Ready);
+
+        mirror
+            .append_session_update(
+                "session",
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed" }),
+            )
+            .unwrap();
+        let entries = entries_from(&mirror, 2);
+        assert_eq!(entries.as_array().unwrap().len(), 2, "no entry was added");
+        assert_eq!(entries[1]["call"]["status"], json!("completed"));
+    }
+
+    #[test]
+    fn an_idle_update_for_a_session_with_unknown_history_changes_nothing() {
+        let mut mirror = mirror();
+        mirror.register_cold("session");
+        // A cold session is not Ready: the update is refused, as before.
+        assert!(
+            mirror
+                .append_session_update("session", agent_update("early", "x"))
+                .is_err()
+        );
+        assert!(mirror.state("session").unwrap().timeline.is_none());
+    }
+
+    #[test]
+    fn the_notification_envelope_is_kept_on_replayed_live_and_idle_updates() {
+        let mut mirror = mirror();
+        mirror.register_cold("session");
+        mirror.begin_load("session", "load").unwrap();
+        mirror
+            .append_load_update_with_meta(
+                "session",
+                "load",
+                agent_update("replayed", "r"),
+                Some(&json!({ "from": "replay" })),
+            )
+            .unwrap();
+        mirror.commit_load("session", "load").unwrap();
+        assert_eq!(
+            timeline_entries(&mirror)[0]["chunks"][0]["notificationMeta"],
+            json!({ "from": "replay" })
+        );
+
+        let operation = mirror
+            .start_turn("session", "intent", text_prompt("next"))
+            .unwrap();
+        mirror
+            .append_turn_update_with_meta(
+                "session",
+                &operation,
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Run" }),
+                Some(&json!({ "from": "live" })),
+            )
+            .unwrap();
+        mirror
+            .complete_turn("session", &operation, json!({ "stopReason": "end_turn" }))
+            .unwrap();
+        mirror
+            .append_session_update_with_meta(
+                "session",
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed" }),
+                Some(&json!({ "from": "late" })),
+            )
+            .unwrap();
+        let entries = timeline_entries(&mirror);
+        assert_eq!(entries[2]["notificationMeta"], json!({ "from": "late" }));
+        assert_eq!(entries[2]["call"]["status"], json!("completed"));
+    }
+
+    #[test]
+    fn an_update_after_the_response_changes_its_entry_in_place() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        let operation = mirror
+            .start_turn("session", "intent", text_prompt("next"))
+            .unwrap();
+        mirror
+            .append_turn_update(
+                "session",
+                &operation,
+                json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Run" }),
+            )
+            .unwrap();
+        mirror
+            .complete_turn("session", &operation, json!({ "stopReason": "end_turn" }))
+            .unwrap();
+        mirror
+            .append_session_update(
+                "session",
+                json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed" }),
+            )
+            .unwrap();
+        let entries = entries_from(&mirror, 2);
+        assert_eq!(entries.as_array().unwrap().len(), 2, "no entry was added");
+        assert_eq!(entries[1]["call"]["status"], json!("completed"));
+    }
+
+    #[test]
+    fn a_rejected_update_leaves_the_timeline_unchanged() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        let operation = mirror
+            .start_turn("session", "intent", text_prompt("next"))
+            .unwrap();
+        let before = timeline_entries(&mirror);
+        assert!(
+            mirror
+                .append_turn_update(
+                    "session",
+                    &operation,
+                    json!({ "sessionUpdate": "plan", "entries": 7 }),
+                )
+                .is_err()
+        );
+        assert_eq!(timeline_entries(&mirror), before);
+    }
+
+    #[test]
+    fn an_exact_echo_of_the_prompt_is_not_a_second_user_entry() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        let operation = mirror
+            .start_turn("session", "intent", text_prompt("next"))
+            .unwrap();
+        mirror
+            .append_turn_update(
+                "session",
+                &operation,
+                json!({ "sessionUpdate": "user_message_chunk", "messageId": "u1", "content": text("next") }),
+            )
+            .unwrap();
+        assert_eq!(
+            entries_from(&mirror, 2),
+            json!([{ "kind": "message", "role": "user", "messageId": "u1",
+                     "chunks": [{ "content": text("next") }] }])
+        );
+    }
+
+    #[test]
+    fn prompt_terminal_retains_the_turn_until_its_commit() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        let operation = mirror
+            .start_turn("session", "intent", text_prompt("next"))
+            .unwrap();
+        mirror
+            .append_turn_update(
+                "session",
                 &operation,
                 json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "answer" } }),
             )
             .unwrap();
         mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
+            .complete_turn("session", &operation, json!({ "stopReason": "end_turn" }))
             .unwrap();
 
         let state = mirror.state("session").unwrap();
@@ -1323,563 +1316,40 @@ mod tests {
             state.active_turn.as_ref().unwrap().terminal,
             Some(json!({ "stopReason": "end_turn" }))
         );
-    }
-
-    #[test]
-    fn observer_during_running_or_reconciling_reads_same_baseline_plus_overlay() {
-        let mut mirror = mirror();
-        load_initial(&mut mirror, "session", 1);
-        let revision = mirror
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-        let operation = match mirror
-            .start_turn("session", 1, &revision, "intent", text_prompt("prompt"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        let running = mirror.view("session", 1).unwrap();
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        let reconciling = mirror.view("session", 1).unwrap();
-
-        assert!(Arc::ptr_eq(&running.baseline, &reconciling.baseline));
-        assert!(running.session.active_turn.is_some());
-        assert!(reconciling.session.active_turn.is_some());
-    }
-
-    #[test]
-    fn successful_reconcile_atomically_advances_baseline_and_drops_overlay() {
-        let mut mirror = mirror();
-        load_initial(&mut mirror, "session", 1);
-        let old = mirror.view("session", 1).unwrap().baseline;
-        let revision = old.revision().to_string();
-        let operation = match mirror
-            .start_turn("session", 1, &revision, "intent", text_prompt("next"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        mirror
-            .append_turn_update(
-                "session",
-                1,
-                &operation,
-                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "new" } }),
-            )
-            .unwrap();
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        mirror.begin_load("session", 1, "reconcile").unwrap();
-        for update in old.updates() {
-            mirror
-                .append_load_update("session", 1, "reconcile", update.clone())
-                .unwrap();
-        }
-        mirror
-            .append_load_update("session", 1, "reconcile", user_update("next"))
-            .unwrap();
-        mirror
-            .append_load_update(
-                "session",
-                1,
-                "reconcile",
-                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "new" } }),
-            )
-            .unwrap();
-        let next = mirror.commit_load("session", 1, "reconcile").unwrap();
-
-        let state = mirror.state("session").unwrap();
-        assert_eq!(state.phase, MirrorPhase::Ready);
-        assert!(state.active_turn.is_none());
-        assert_ne!(next.revision(), revision);
-        assert!(!Arc::ptr_eq(&old, &next));
-    }
-
-    #[test]
-    fn completed_turn_can_atomically_advance_the_in_memory_baseline_without_load() {
-        let mut mirror = mirror();
-        mirror.register_new("session", 1);
-        let old = mirror.view("session", 1).unwrap().baseline;
-        let revision = old.revision().to_string();
-        let prompt = text_prompt("next");
-        let operation = match mirror
-            .start_turn("session", 1, &revision, "intent", prompt.clone())
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        for text in ["new ", "answer"] {
-            mirror
-                .append_turn_update(
-                    "session",
-                    1,
-                    &operation,
-                    json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "messageId": "answer",
-                        "content": { "type": "text", "text": text }
-                    }),
-                )
-                .unwrap();
-        }
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-
-        let next = mirror
-            .commit_completed_turn_from_memory("session", 1, &operation)
-            .unwrap();
-
         assert_eq!(
-            next.updates(),
-            &[
-                json!({
-                    "sessionUpdate": "user_message_chunk",
-                    "content": { "type": "text", "text": "next" },
-                    "_meta": {
-                        "attyd": {
-                            "turnOperationId": operation,
-                        }
-                    },
-                }),
-                json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "messageId": "answer",
-                    "content": { "type": "text", "text": "new answer" }
-                }),
-            ]
-        );
-        assert_ne!(next.revision(), revision);
-        let state = mirror.state("session").unwrap();
-        assert_eq!(state.phase, MirrorPhase::Ready);
-        assert!(state.active_turn.is_none());
-        assert_eq!(state.history_revision.as_deref(), Some(next.revision()));
-        assert_eq!(state.turn_outcomes.len(), 1);
-        assert_eq!(state.turn_outcomes[0].operation_id, operation);
-        assert_eq!(state.turn_outcomes[0].after_update, 2);
-        assert_eq!(
-            state.turn_outcomes[0].response,
-            json!({ "stopReason": "end_turn" })
-        );
-        assert!(matches!(
-            mirror.start_turn("session", 1, next.revision(), "intent", prompt),
-            Ok(TurnAdmission::Duplicate { operation_id }) if operation_id == operation
-        ));
-
-        let second_operation = match mirror
-            .start_turn(
-                "session",
-                1,
-                next.revision(),
-                "second-intent",
-                text_prompt("again"),
-            )
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        mirror
-            .append_turn_update(
-                "session",
-                1,
-                &second_operation,
-                json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "messageId": "second-answer",
-                    "content": { "type": "text", "text": "done" }
-                }),
-            )
-            .unwrap();
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &second_operation,
-                json!({ "stopReason": "max_tokens" }),
-            )
-            .unwrap();
-        let final_snapshot = mirror
-            .commit_completed_turn_from_memory("session", 1, &second_operation)
-            .unwrap();
-        let state = mirror.state("session").unwrap();
-        assert_eq!(state.turn_outcomes.len(), 2);
-        assert_eq!(state.turn_outcomes[0].after_update, 2);
-        assert_eq!(state.turn_outcomes[1].after_update, 4);
-        assert_eq!(final_snapshot.updates().len(), 4);
-        let view = mirror.view_value("session", 1).unwrap();
-        assert_eq!(view["session"]["turnOutcomes"].as_array().unwrap().len(), 2);
-
-        mirror.begin_load("session", 1, "fresh-load").unwrap();
-        for update in final_snapshot.updates() {
-            mirror
-                .append_load_update("session", 1, "fresh-load", update.clone())
-                .unwrap();
-        }
-        mirror.commit_load("session", 1, "fresh-load").unwrap();
-        assert!(mirror.state("session").unwrap().turn_outcomes.is_empty());
-    }
-
-    #[test]
-    fn released_terminal_output_survives_commit_without_rewriting_agent_fields() {
-        let mut mirror = mirror();
-        mirror.register_new("session", 1);
-        let revision = mirror
-            .view("session", 1)
-            .unwrap()
-            .baseline
-            .revision()
-            .to_string();
-        let operation = match mirror
-            .start_turn("session", 1, &revision, "intent", text_prompt("run"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        mirror
-            .append_turn_update(
-                "session",
-                1,
-                &operation,
-                json!({
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "tool",
-                    "title": "shell",
-                    "status": "completed",
-                    "content": [{ "type": "terminal", "terminalId": "terminal" }],
-                    "rawOutput": { "agent": "original output" },
-                }),
-            )
-            .unwrap();
-
-        assert!(
-            mirror
-                .retain_terminal_output(
-                    "session",
-                    1,
-                    "terminal",
-                    &json!({
-                        "output": "tool output",
-                        "truncated": false,
-                        "exitStatus": { "exitCode": 0 },
-                        "released": true,
-                    }),
-                )
-                .unwrap()
-        );
-        assert!(
-            !mirror
-                .retain_terminal_output(
-                    "session",
-                    1,
-                    "terminal",
-                    &json!({ "output": "must not overwrite Agent output" }),
-                )
-                .unwrap()
-        );
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        let committed = mirror
-            .commit_completed_turn_from_memory("session", 1, &operation)
-            .unwrap();
-        let tool = committed
-            .updates()
-            .iter()
-            .find(|update| update["sessionUpdate"] == "tool_call")
-            .unwrap();
-        assert_eq!(tool["rawOutput"], json!({ "agent": "original output" }));
-        let view = mirror.view_value("session", 1).unwrap();
-        assert_eq!(view["terminals"]["terminal"]["output"], "tool output");
-        assert_eq!(view["terminals"]["terminal"]["exitStatus"]["exitCode"], 0);
-        assert_eq!(view["terminals"]["terminal"]["sessionId"], "session");
-        assert_eq!(view["terminals"]["terminal"]["terminalId"], "terminal");
-        assert!(view["session"].get("terminals").is_none());
-        assert_eq!(mirror.overlay_bytes, 0);
-    }
-
-    #[test]
-    fn terminal_released_after_its_turn_is_retained_only_for_matching_history() {
-        let mut mirror = mirror();
-        mirror.register_new("session", 1);
-        mirror.begin_load("session", 1, "history").unwrap();
-        mirror
-            .append_load_update(
-                "session",
-                1,
-                "history",
-                json!({
-                    "sessionUpdate": "tool_call", "toolCallId": "tool", "title": "run",
-                    "content": [{ "type": "terminal", "terminalId": "terminal" }],
-                }),
-            )
-            .unwrap();
-        mirror.commit_load("session", 1, "history").unwrap();
-        let output = json!({ "output": "retained", "released": true });
-        assert!(
-            !mirror
-                .retain_terminal_output("session", 1, "unreferenced", &output)
-                .unwrap()
-        );
-        assert!(
-            !mirror
-                .retain_terminal_output(
-                    "session",
-                    1,
-                    "terminal",
-                    &json!({
-                        "output": "", "outputAppend": true, "released": true,
-                    })
-                )
-                .unwrap()
-        );
-        assert!(
-            mirror
-                .retain_terminal_output("session", 1, "terminal", &output)
-                .unwrap()
-        );
-        let view = mirror.view_value("session", 1).unwrap();
-        assert_eq!(view["terminals"]["terminal"]["output"], "retained");
-        assert!(view["baseline"]["updates"][0].get("rawOutput").is_none());
-        assert_eq!(view["terminals"].as_object().unwrap().len(), 1);
-
-        mirror.begin_load("session", 1, "replacement").unwrap();
-        mirror.commit_load("session", 1, "replacement").unwrap();
-        assert_eq!(
-            mirror.view_value("session", 1).unwrap()["terminals"],
-            json!({})
-        );
-        assert_eq!(mirror.retained_terminal_bytes, 0);
-    }
-
-    #[test]
-    fn retained_terminal_output_is_accounted_and_removed_with_its_incarnation() {
-        let mut mirror = mirror();
-        mirror.register_new("session", 1);
-        mirror.begin_load("session", 1, "history").unwrap();
-        mirror
-            .append_load_update(
-                "session",
-                1,
-                "history",
-                json!({
-                    "sessionUpdate": "tool_call", "toolCallId": "tool", "title": "run",
-                    "content": [{ "type": "terminal", "terminalId": "terminal" }],
-                }),
-            )
-            .unwrap();
-        mirror.commit_load("session", 1, "history").unwrap();
-        mirror
-            .retain_terminal_output(
-                "session",
-                1,
-                "terminal",
-                &json!({
-                    "output": "retained", "released": true,
-                }),
-            )
-            .unwrap();
-        assert!(mirror.retained_terminal_bytes >= "retained".len());
-        mirror.remove("session", 2);
-        assert!(mirror.retained_terminal_bytes > 0);
-        mirror.register_new("session", 2);
-        assert_eq!(mirror.retained_terminal_bytes, 0);
-        assert!(mirror.retained_terminals.is_empty());
-        assert_eq!(
-            mirror.view_value("session", 2).unwrap()["terminals"],
-            json!({})
-        );
-        assert_eq!(
-            mirror.retain_terminal_output("session", 1, "terminal", &json!({})),
-            Err(MirrorError::StaleIncarnation)
-        );
-    }
-
-    #[test]
-    fn rejected_in_memory_commit_preserves_the_completed_overlay_and_old_baseline() {
-        let mut mirror = mirror();
-        mirror.register_new("session", 1);
-        let old = mirror.view("session", 1).unwrap().baseline;
-        let operation = match mirror
-            .start_turn("session", 1, old.revision(), "intent", text_prompt("next"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-
-        assert!(matches!(
-            mirror.commit_completed_turn_from_memory("session", 1, "stale-operation"),
+            mirror.commit_completed_turn("session", "stale-operation"),
             Err(MirrorError::OperationMismatch)
-        ));
-        let retained = mirror.view("session", 1).unwrap();
-        assert!(Arc::ptr_eq(&retained.baseline, &old));
-        assert_eq!(retained.session.phase, MirrorPhase::Reconciling);
-        assert_eq!(
-            retained
-                .session
-                .active_turn
-                .as_ref()
-                .map(|turn| turn.operation_id.as_str()),
-            Some(operation.as_str())
         );
-    }
-
-    #[test]
-    fn reconciliation_cannot_drop_a_completed_agent_answer() {
-        let mut mirror = mirror();
-        load_initial(&mut mirror, "session", 1);
-        let revision = mirror
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-        let operation = match mirror
-            .start_turn("session", 1, &revision, "intent", text_prompt("next"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        mirror
-            .append_turn_update(
-                "session",
-                1,
-                &operation,
-                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "answer" } }),
-            )
-            .unwrap();
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        mirror.begin_load("session", 1, "reconcile").unwrap();
-        mirror
-            .append_load_update("session", 1, "reconcile", user_update("next"))
-            .unwrap();
-
-        assert!(matches!(
-            mirror.commit_load("session", 1, "reconcile"),
-            Err(MirrorError::InconsistentHistory)
-        ));
-        assert!(mirror.state("session").unwrap().active_turn.is_some());
-    }
-
-    #[test]
-    fn reconciliation_cannot_drop_a_completed_tool_result() {
-        let mut mirror = mirror();
-        load_initial(&mut mirror, "session", 1);
-        let revision = mirror
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-        let operation = match mirror
-            .start_turn("session", 1, &revision, "intent", text_prompt("next"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        mirror
-            .append_turn_update(
-                "session",
-                1,
-                &operation,
-                json!({
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": "tool-1",
-                    "title": "read",
-                    "status": "completed",
-                    "content": [{ "type": "content", "content": { "type": "text", "text": "result" } }]
-                }),
-            )
-            .unwrap();
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        mirror.begin_load("session", 1, "reconcile").unwrap();
-        mirror
-            .append_load_update("session", 1, "reconcile", user_update("next"))
-            .unwrap();
-
-        assert!(matches!(
-            mirror.commit_load("session", 1, "reconcile"),
-            Err(MirrorError::InconsistentHistory)
-        ));
+        mirror.commit_completed_turn("session", &operation).unwrap();
+        let state = mirror.state("session").unwrap();
+        assert_eq!(state.phase, MirrorPhase::Ready);
+        assert!(state.active_turn.is_none());
+        assert_eq!(
+            mirror.can_begin("session", SessionAdmission::Prompt),
+            Ok(())
+        );
     }
 
     #[test]
     fn resumed_cache_does_not_enable_commands_between_automatic_load_attempts() {
         let mut mirror = mirror();
-        mirror.register_cold("session", 1);
-        mirror.begin_load("session", 1, "resume").unwrap();
+        mirror.register_cold("session");
+        mirror.begin_load("session", "resume").unwrap();
         mirror
-            .append_load_update("session", 1, "resume", user_update("cached"))
+            .append_load_update("session", "resume", user_update("cached"))
             .unwrap();
-        let cached = mirror
-            .commit_attachment_cache("session", 1, "resume")
-            .unwrap();
+        mirror.commit_attachment_cache("session", "resume").unwrap();
         assert_eq!(mirror.state("session").unwrap().phase, MirrorPhase::Cold);
+        let cached = session_history(&mirror);
+        assert_eq!(cached, Some(History::Partial));
 
         for attempt in ["automatic-first", "automatic-retry"] {
-            mirror.begin_load("session", 1, attempt).unwrap();
+            mirror.begin_load("session", attempt).unwrap();
             mirror
-                .fail_load("session", 1, attempt, "temporary", true)
+                .fail_load("session", attempt, "temporary", true)
                 .unwrap();
-            let view = mirror.view("session", 1).unwrap();
-            assert!(Arc::ptr_eq(&cached, &view.baseline));
-            assert!(view.session.history_revision.is_some());
-            assert_eq!(view.session.phase, MirrorPhase::Loading);
+            assert_eq!(session_history(&mirror), cached);
+            assert_eq!(mirror.state("session").unwrap().phase, MirrorPhase::Loading);
             for admission in [
                 SessionAdmission::Prompt,
                 SessionAdmission::Control,
@@ -1888,575 +1358,159 @@ mod tests {
                 SessionAdmission::Attachment,
             ] {
                 assert_eq!(
-                    mirror.can_begin("session", 1, admission),
+                    mirror.can_begin("session", admission),
                     Err(MirrorError::WrongPhase)
                 );
             }
         }
-        mirror.begin_load("session", 1, "successful-retry").unwrap();
+        mirror.begin_load("session", "successful-retry").unwrap();
         mirror
-            .append_load_update("session", 1, "successful-retry", user_update("complete"))
+            .append_load_update("session", "successful-retry", user_update("complete"))
             .unwrap();
-        mirror
-            .commit_load("session", 1, "successful-retry")
-            .unwrap();
+        mirror.commit_load("session", "successful-retry").unwrap();
         assert_eq!(
-            mirror.can_begin("session", 1, SessionAdmission::Prompt),
+            mirror.can_begin("session", SessionAdmission::Prompt),
             Ok(())
         );
+    }
+
+    #[test]
+    fn cached_history_keeps_a_known_timeline_and_installs_one_only_when_unknown() {
+        let mut mirror = mirror();
+        load_initial(&mut mirror, "session");
+        let known = mirror.state("session").unwrap().timeline.clone().unwrap();
+        mirror.use_cached_history("session").unwrap();
+        assert!(Arc::ptr_eq(
+            &known,
+            mirror.state("session").unwrap().timeline.as_ref().unwrap()
+        ));
+        assert_eq!(session_history(&mirror), Some(History::Complete));
+
+        mirror.register_cold("fork");
+        mirror.use_cached_history("fork").unwrap();
+        let fork = mirror.state("fork").unwrap();
+        assert_eq!(fork.phase, MirrorPhase::Ready);
+        assert_eq!(fork.history, Some(History::Partial));
+        assert!(fork.timeline.is_some());
     }
 
     #[test]
     fn failed_explicit_load_restores_its_admission_phase() {
         for origin in [MirrorPhase::Ready, MirrorPhase::Blocked] {
             let mut mirror = mirror();
-            load_initial(&mut mirror, "session", 1);
-            let old = mirror.view("session", 1).unwrap().baseline;
+            load_initial(&mut mirror, "session");
+            let old = session_history(&mirror);
             if origin == MirrorPhase::Blocked {
-                mirror.begin_load("session", 1, "fatal").unwrap();
+                mirror.begin_load("session", "fatal").unwrap();
                 mirror
-                    .fail_load("session", 1, "fatal", "unrecoverable", false)
+                    .fail_load("session", "fatal", "unrecoverable", false)
                     .unwrap();
             }
             mirror
-                .begin_exclusive("session", 1, SessionOperationKind::Load, "explicit")
+                .begin_exclusive("session", SessionOperationKind::Load, "explicit")
                 .unwrap();
-            mirror.begin_load("session", 1, "explicit").unwrap();
+            mirror.begin_load("session", "explicit").unwrap();
             mirror
-                .fail_load("session", 1, "explicit", "temporary", true)
+                .append_load_update("session", "explicit", user_update("partial"))
+                .unwrap();
+            mirror
+                .fail_load("session", "explicit", "temporary", true)
                 .unwrap();
             assert_eq!(mirror.state("session").unwrap().phase, origin);
             assert_eq!(
-                mirror.can_begin("session", 1, SessionAdmission::Attachment),
+                mirror.can_begin("session", SessionAdmission::Attachment),
                 Err(MirrorError::WrongPhase)
             );
             mirror
-                .settle_exclusive("session", 1, SessionAdmission::Attachment, "explicit")
+                .settle_exclusive("session", SessionAdmission::Attachment, "explicit")
                 .unwrap();
             assert_eq!(
-                mirror.can_begin("session", 1, SessionAdmission::Attachment),
+                mirror.can_begin("session", SessionAdmission::Attachment),
                 Ok(())
             );
-            assert!(Arc::ptr_eq(
-                &old,
-                &mirror.view("session", 1).unwrap().baseline
-            ));
+            assert_eq!(session_history(&mirror), old, "a failed load leaves the known history");
             assert!(mirror.state("session").unwrap().load_origin.is_none());
+            assert_eq!(
+                mirror.state("session").unwrap().sync_error.as_deref(),
+                Some("temporary")
+            );
         }
     }
 
     #[test]
-    fn reconcile_failure_keeps_old_baseline_and_completed_overlay() {
+    fn a_second_turn_while_running_is_rejected() {
         let mut mirror = mirror();
-        load_initial(&mut mirror, "session", 1);
-        let old = mirror.view("session", 1).unwrap().baseline;
-        let revision = old.revision().to_string();
-        let operation = match mirror
-            .start_turn("session", 1, &revision, "intent", text_prompt("next"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
+        mirror.register_new("session");
         mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        mirror.begin_load("session", 1, "failed").unwrap();
-        mirror
-            .append_load_update("session", 1, "failed", json!({ "partial": true }))
-            .unwrap();
-        mirror
-            .fail_load("session", 1, "failed", "temporary", true)
+            .start_turn("session", "first", vec![json!("one")])
             .unwrap();
 
-        let view = mirror.view("session", 1).unwrap();
-        assert!(Arc::ptr_eq(&old, &view.baseline));
-        assert_eq!(view.session.phase, MirrorPhase::Reconciling);
-        assert!(view.session.active_turn.is_some());
-        assert_eq!(view.session.sync_error.as_deref(), Some("temporary"));
-    }
-
-    #[test]
-    fn explicit_blocked_recovery_preserves_the_completed_turn_until_full_replay_commits() {
-        let mut mirror = mirror();
-        load_initial(&mut mirror, "session", 1);
-        let old = mirror.view("session", 1).unwrap().baseline;
-        let operation = match mirror
-            .start_turn("session", 1, old.revision(), "intent", text_prompt("next"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        let answer = json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "answer" } });
-        mirror
-            .append_turn_update("session", 1, &operation, answer.clone())
-            .unwrap();
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        mirror
-            .block_turn("session", 1, &operation, "commit failed")
-            .unwrap();
-        let retained = mirror.state("session").unwrap().active_turn.clone();
-
-        mirror
-            .begin_exclusive("session", 1, SessionOperationKind::Load, "recover")
-            .unwrap();
         assert_eq!(
-            mirror.begin_load("session", 1, "wrong-attempt"),
+            mirror.start_turn("session", "second", vec![json!("two")]),
             Err(MirrorError::WrongPhase)
-        );
-        mirror.begin_load("session", 1, "recover").unwrap();
-        for update in old.updates() {
-            mirror
-                .append_load_update("session", 1, "recover", update.clone())
-                .unwrap();
-        }
-        mirror
-            .append_load_update("session", 1, "recover", user_update("next"))
-            .unwrap();
-        assert_eq!(
-            mirror.commit_load("session", 1, "recover").unwrap_err(),
-            MirrorError::InconsistentHistory
-        );
-        let incomplete = mirror.view("session", 1).unwrap();
-        assert!(Arc::ptr_eq(&old, &incomplete.baseline));
-        assert_eq!(incomplete.session.active_turn, retained);
-
-        mirror
-            .append_load_update("session", 1, "recover", answer)
-            .unwrap();
-        mirror.commit_load("session", 1, "recover").unwrap();
-        assert_eq!(
-            mirror.can_begin("session", 1, SessionAdmission::Prompt),
-            Err(MirrorError::WrongPhase)
-        );
-        mirror
-            .settle_exclusive("session", 1, SessionAdmission::Attachment, "recover")
-            .unwrap();
-        assert_eq!(
-            mirror.can_begin("session", 1, SessionAdmission::Prompt),
-            Ok(())
-        );
-        let recovered = mirror.view("session", 1).unwrap();
-        assert_ne!(recovered.baseline.revision(), old.revision());
-        assert!(recovered.session.active_turn.is_none());
-        assert_eq!(recovered.baseline.updates().len(), 3);
-    }
-
-    #[test]
-    fn stale_base_and_second_turn_while_running_are_rejected() {
-        let mut mirror = mirror();
-        mirror.register_new("session", 1);
-        let revision = mirror
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-        mirror
-            .start_turn("session", 1, &revision, "first", vec![json!("one")])
-            .unwrap();
-
-        assert_eq!(
-            mirror.start_turn("session", 1, &revision, "second", vec![json!("two")]),
-            Err(MirrorError::WrongPhase)
-        );
-        assert_eq!(
-            mirror.start_turn("session", 1, "old", "third", vec![json!("three")]),
-            Err(MirrorError::WrongPhase)
-        );
-    }
-
-    #[test]
-    fn duplicate_intent_never_dispatches_twice_before_or_after_fast_reconcile() {
-        let mut mirror = mirror();
-        mirror.register_new("session", 1);
-        let revision = mirror
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-        let prompt = vec![json!({ "type": "text", "text": "same" })];
-        let operation = match mirror
-            .start_turn("session", 1, &revision, "intent", prompt.clone())
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        assert_eq!(
-            mirror.start_turn("session", 1, &revision, "intent", prompt.clone()),
-            Ok(TurnAdmission::Duplicate {
-                operation_id: operation.clone()
-            })
-        );
-        assert_eq!(
-            mirror.start_turn("session", 1, &revision, "intent", text_prompt("changed")),
-            Err(MirrorError::IdempotencyConflict)
-        );
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        mirror.begin_load("session", 1, "load").unwrap();
-        mirror
-            .append_load_update("session", 1, "load", user_update("same"))
-            .unwrap();
-        mirror
-            .append_load_update(
-                "session",
-                1,
-                "load",
-                json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "done" } }),
-            )
-            .unwrap();
-        let successor = mirror.commit_load("session", 1, "load").unwrap();
-
-        assert!(matches!(
-            mirror.start_turn("session", 1, successor.revision(), "intent", prompt),
-            Ok(TurnAdmission::Duplicate { .. })
-        ));
-        assert_eq!(
-            mirror.start_turn(
-                "session",
-                1,
-                successor.revision(),
-                "intent",
-                text_prompt("changed")
-            ),
-            Err(MirrorError::IdempotencyConflict)
-        );
-    }
-
-    #[test]
-    fn consumed_intent_returns_its_original_operation_after_reconcile() {
-        let mut mirror = mirror();
-        mirror.register_new("session", 1);
-        let revision = mirror
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-        let prompt = text_prompt("same");
-        let operation = match mirror
-            .start_turn("session", 1, &revision, "old-intent", prompt.clone())
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        mirror.begin_load("session", 1, "load").unwrap();
-        mirror
-            .append_load_update("session", 1, "load", user_update("same"))
-            .unwrap();
-        let successor = mirror.commit_load("session", 1, "load").unwrap();
-
-        assert_eq!(
-            mirror.start_turn("session", 1, successor.revision(), "old-intent", prompt,),
-            Ok(TurnAdmission::Duplicate {
-                operation_id: operation
-            })
-        );
-    }
-
-    #[test]
-    fn candidate_missing_the_previous_baseline_never_commits() {
-        let mut mirror = mirror();
-        load_initial(&mut mirror, "session", 1);
-        let revision = mirror
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-        let operation = match mirror
-            .start_turn("session", 1, &revision, "intent", text_prompt("prompt"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        mirror.begin_load("session", 1, "stale").unwrap();
-        mirror
-            .append_load_update("session", 1, "stale", json!({ "different": true }))
-            .unwrap();
-
-        assert!(matches!(
-            mirror.commit_load("session", 1, "stale"),
-            Err(MirrorError::InconsistentHistory)
-        ));
-        assert_eq!(
-            mirror.state("session").unwrap().phase,
-            MirrorPhase::Reconciling
         );
     }
 
     #[test]
     fn retryable_initial_load_can_start_a_new_single_flight_attempt() {
         let mut mirror = mirror();
-        mirror.register_cold("session", 1);
-        mirror.begin_load("session", 1, "first").unwrap();
+        mirror.register_cold("session");
+        mirror.begin_load("session", "first").unwrap();
         mirror
-            .append_load_update("session", 1, "first", user_update("partial"))
+            .append_load_update("session", "first", user_update("partial"))
             .unwrap();
         mirror
-            .fail_load("session", 1, "first", "temporary", true)
+            .fail_load("session", "first", "temporary", true)
             .unwrap();
+        assert_eq!(session_history(&mirror), None);
 
-        mirror.begin_load("session", 1, "second").unwrap();
+        mirror.begin_load("session", "second").unwrap();
         mirror
-            .append_load_update("session", 1, "second", user_update("complete"))
+            .append_load_update("session", "second", user_update("complete"))
             .unwrap();
-        let snapshot = mirror.commit_load("session", 1, "second").unwrap();
+        mirror.commit_load("session", "second").unwrap();
 
-        assert_eq!(snapshot.updates(), &[user_update("complete")]);
+        assert_eq!(session_history(&mirror), Some(History::Complete));
+        assert_eq!(timeline_entries(&mirror).as_array().unwrap().len(), 1);
         assert_eq!(mirror.state("session").unwrap().phase, MirrorPhase::Ready);
     }
 
     #[test]
     fn invalidated_load_attempt_cannot_commit_a_truncated_replay() {
         let mut mirror = mirror();
-        mirror.register_cold("session", 1);
-        mirror.begin_load("session", 1, "invalid").unwrap();
+        mirror.register_cold("session");
+        mirror.begin_load("session", "invalid").unwrap();
         mirror
-            .append_load_update("session", 1, "invalid", user_update("retained"))
+            .append_load_update("session", "invalid", user_update("retained"))
             .unwrap();
-        mirror.invalidate_load("session", 1, "invalid").unwrap();
+        mirror.invalidate_load("session", "invalid").unwrap();
 
         assert!(matches!(
-            mirror.append_load_update("session", 1, "invalid", user_update("ignored")),
+            mirror.append_load_update("session", "invalid", user_update("ignored")),
             Err(MirrorError::History(HistoryCacheError::InvalidReplay))
         ));
         assert!(matches!(
-            mirror.commit_load("session", 1, "invalid"),
+            mirror.commit_load("session", "invalid"),
             Err(MirrorError::History(HistoryCacheError::InvalidReplay))
         ));
+        assert_eq!(session_history(&mirror), None);
         mirror
-            .fail_load("session", 1, "invalid", "invalid replay", false)
+            .fail_load("session", "invalid", "invalid replay", false)
             .unwrap();
         assert_eq!(mirror.state("session").unwrap().phase, MirrorPhase::Blocked);
+        assert_eq!(session_history(&mirror), None);
     }
 
     #[test]
-    fn reconciliation_compares_normalized_history_not_text_chunk_boundaries() {
+    fn a_large_valid_turn_is_kept_whole() {
         let mut mirror = mirror();
-        mirror.register_cold("session", 1);
-        mirror.begin_load("session", 1, "initial").unwrap();
-        for text in ["old ", "answer"] {
-            mirror
-                .append_load_update(
-                    "session",
-                    1,
-                    "initial",
-                    json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": text }
-                    }),
-                )
-                .unwrap();
-        }
-        let old = mirror.commit_load("session", 1, "initial").unwrap();
-        assert_eq!(old.updates().len(), 1);
-        let operation = match mirror
-            .start_turn("session", 1, old.revision(), "intent", text_prompt("next"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
+        mirror.register_new("session");
+        let operation = mirror
+            .start_turn("session", "intent", text_prompt("prompt"))
             .unwrap();
-        mirror.begin_load("session", 1, "reconcile").unwrap();
-        mirror
-            .append_load_update(
-                "session",
-                1,
-                "reconcile",
-                json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": { "type": "text", "text": "old answer" }
-                }),
-            )
-            .unwrap();
-        mirror
-            .append_load_update("session", 1, "reconcile", user_update("next"))
-            .unwrap();
-
-        assert!(mirror.commit_load("session", 1, "reconcile").is_ok());
-    }
-
-    #[test]
-    fn reconciliation_does_not_require_optional_message_ids_to_survive_reload() {
-        let mut mirror = mirror();
-        mirror.register_cold("session", 1);
-        mirror.begin_load("session", 1, "initial").unwrap();
-        mirror
-            .append_load_update(
-                "session",
-                1,
-                "initial",
-                json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "messageId": "connection-one",
-                    "content": { "type": "text", "text": "old answer" }
-                }),
-            )
-            .unwrap();
-        let old = mirror.commit_load("session", 1, "initial").unwrap();
-        let operation = match mirror
-            .start_turn("session", 1, old.revision(), "intent", text_prompt("next"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        mirror.begin_load("session", 1, "reconcile").unwrap();
-        mirror
-            .append_load_update(
-                "session",
-                1,
-                "reconcile",
-                json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "messageId": "connection-two",
-                    "content": { "type": "text", "text": "old answer" }
-                }),
-            )
-            .unwrap();
-        mirror
-            .append_load_update("session", 1, "reconcile", user_update("next"))
-            .unwrap();
-
-        assert!(mirror.commit_load("session", 1, "reconcile").is_ok());
-    }
-
-    #[test]
-    fn reconciliation_allows_repartitioned_text_with_reassigned_message_ids() {
-        let mut mirror = mirror();
-        mirror.register_cold("session", 1);
-        mirror.begin_load("session", 1, "initial").unwrap();
-        for (message_id, text) in [("old-a", "old "), ("old-b", "answer")] {
-            mirror
-                .append_load_update(
-                    "session",
-                    1,
-                    "initial",
-                    json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "messageId": message_id,
-                        "content": { "type": "text", "text": text }
-                    }),
-                )
-                .unwrap();
-        }
-        let old = mirror.commit_load("session", 1, "initial").unwrap();
-        assert_eq!(old.updates().len(), 2);
-        assert_eq!(old.updates()[0]["messageId"], "old-a");
-        assert_eq!(old.updates()[1]["messageId"], "old-b");
-        let operation = match mirror
-            .start_turn("session", 1, old.revision(), "intent", text_prompt("next"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
-        mirror
-            .complete_turn(
-                "session",
-                1,
-                &operation,
-                json!({ "stopReason": "end_turn" }),
-            )
-            .unwrap();
-        mirror.begin_load("session", 1, "reconcile").unwrap();
-        mirror
-            .append_load_update(
-                "session",
-                1,
-                "reconcile",
-                json!({
-                    "sessionUpdate": "agent_message_chunk",
-                    "messageId": "new-id",
-                    "content": { "type": "text", "text": "old answer" }
-                }),
-            )
-            .unwrap();
-        mirror
-            .append_load_update("session", 1, "reconcile", user_update("next"))
-            .unwrap();
-
-        assert!(mirror.commit_load("session", 1, "reconcile").is_ok());
-    }
-
-    #[test]
-    fn overlay_accounting_does_not_reject_a_large_valid_turn() {
-        let mut mirror = mirror();
-        mirror.register_new("session", 1);
-        let revision = mirror
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-        let operation = match mirror
-            .start_turn("session", 1, &revision, "intent", text_prompt("prompt"))
-            .unwrap()
-        {
-            TurnAdmission::Accepted { operation_id } => operation_id,
-            _ => unreachable!(),
-        };
         mirror
             .append_turn_update(
                 "session",
-                1,
                 &operation,
                 json!({
                     "sessionUpdate": "agent_message_chunk",
@@ -2464,7 +1518,6 @@ mod tests {
                 }),
             )
             .unwrap();
-        assert!(mirror.overlay_bytes > 8_192);
         assert_eq!(
             mirror
                 .state("session")
@@ -2477,27 +1530,7 @@ mod tests {
             1
         );
 
-        mirror.abort_turn("session", 1, &operation).unwrap();
-        assert_eq!(mirror.overlay_bytes, 0);
-    }
-
-    #[test]
-    fn stale_incarnation_removal_cannot_drop_the_current_session() {
-        let mut mirror = mirror();
-        mirror.register_new("session", 2);
-        let revision = mirror
-            .state("session")
-            .unwrap()
-            .history_revision
-            .clone()
-            .unwrap();
-
-        mirror.remove("session", 1);
-
-        assert_eq!(
-            mirror.state("session").unwrap().history_revision.as_deref(),
-            Some(revision.as_str())
-        );
-        assert!(mirror.view("session", 2).is_ok());
+        mirror.abort_turn("session", &operation).unwrap();
+        assert!(mirror.state("session").unwrap().active_turn.is_none());
     }
 }

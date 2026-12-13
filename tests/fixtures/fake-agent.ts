@@ -41,7 +41,10 @@ const terminalAuthFile = process.env.ATTYD_FAKE_AUTH_FILE;
 const disconnectCancelFile = process.env.ATTYD_FAKE_DISCONNECT_CANCEL_FILE;
 const processMarkerFile = process.env.ATTYD_FAKE_PROCESS_MARKER_FILE;
 const turnCollapseGate = process.env.ATTYD_FAKE_TURN_COLLAPSE_GATE;
+const turnEndGate = process.env.ATTYD_FAKE_TURN_END_GATE;
 const turnDesign = process.env.ATTYD_FAKE_TURN_DESIGN === "1";
+// A JSON array that replaces the advertised authentication methods.
+const authMethodsOverride = process.env.ATTYD_FAKE_AUTH_METHODS;
 
 if (processMarkerFile) writeFileSync(processMarkerFile, `${process.pid}\n`);
 
@@ -157,7 +160,9 @@ const agent = acp
             },
           },
       agentInfo: { name: "attyd-test-agent", version: "1.0.0" },
-      authMethods: invalidTerminalAuth
+      authMethods: authMethodsOverride
+        ? JSON.parse(authMethodsOverride)
+        : invalidTerminalAuth
         ? [{
             id: "terminal-login",
             name: "Terminal login",
@@ -279,6 +284,15 @@ const agent = acp
     }
     if (failLoadAlways) {
       throw acp.RequestError.invalidParams(undefined, "Synthetic deterministic load failure");
+    }
+    // A held session's BranchSync v1 title comes from its notifications, not session/list.
+    const title = params.sessionId === "saved-session" ? "Saved ACP session"
+      : params.sessionId === "earlier-session" ? "Earlier Agent thread" : undefined;
+    if (title != null) {
+      await client.notify(acp.methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: "session_info_update", title },
+      });
     }
     if (invalidLoadModeOnce && loadAttempts === 1) {
       await client.notify(acp.methods.client.session.update, {
@@ -560,7 +574,9 @@ const agent = acp
       observedMcpNotifications.push(params);
     },
   )
-  .onRequest(acp.methods.agent.session.prompt, async ({ params, client, requestId }) => {
+  // `holdTurnEnd` lets a browser test inspect a turn's process before the turn
+  // ends; BranchSync v1 removes the process when the turn commits.
+  .onRequest(acp.methods.agent.session.prompt, async (context) => holdTurnEnd(context.params, await (async ({ params, client, requestId }: typeof context) => {
     const promptText = params.prompt
       .filter((block) => block.type === "text")
       .map((block) => block.text)
@@ -1384,6 +1400,52 @@ const agent = acp
       await waitForStage("finish");
       return { stopReason: "end_turn" };
     }
+    if (promptText === "output-paging-flow" || promptText === "device-window-flow") {
+      const toolCallId = `paging-${requestId}-gate`;
+      // Both barriers update this existing tool. Adding a tool between chunks would start a
+      // different message entry, so it would not exercise paging one growing text position.
+      await client.notify(acp.methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: "tool_call", toolCallId, title: "Paging checkpoints", status: "in_progress" },
+      });
+      const chunk = (text: string) => client.notify(acp.methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk" as const, messageId: `paging-${requestId}`, content: { type: "text" as const, text } },
+      });
+      const gate = (stage: string) => client.request(acp.methods.client.session.requestPermission, {
+        sessionId: params.sessionId,
+        toolCall: { toolCallId, title: stage },
+        options: [{ optionId: "continue", name: "Continue", kind: "allow_once" }],
+      });
+      if (promptText === "device-window-flow") {
+        await chunk("🙂".repeat(1024));
+        const answer = await gate("Continue device output");
+        if (answer.outcome.outcome !== "selected" || answer.outcome.optionId !== "continue") throw new Error("permission denied");
+        await chunk("中".repeat(50));
+        return { stopReason: "end_turn" };
+      }
+      await chunk("x");
+      await chunk("é".repeat(524_288));
+      await gate("Capture paging version");
+      for (let index = 0; index < 40; index += 1) await chunk("y");
+      await gate("Page before the turn ends");
+      return { stopReason: "end_turn" };
+    }
+    if (promptText.includes("output-window-flow")) {
+      // One Agent message that grows in the ways a window of its text must follow: many small
+      // chunks, one piece of 1 MiB, one byte, and 12,000 bytes after it (docs/protocol.md §5.4).
+      const messageId = `output-window-${requestId}`;
+      const chunk = (text: string) => client.notify(acp.methods.client.session.update, {
+        sessionId: params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk" as const, messageId, content: { type: "text" as const, text } },
+      });
+      for (let index = 0; index < 40; index += 1) await chunk(`small ${String(index).padStart(2, "0")}\n`);
+      await chunk("é".repeat(524_288));
+      await chunk("!");
+      await chunk("0123456789ab".repeat(1000));
+      await chunk("end of output");
+      return { stopReason: "end_turn" };
+    }
     if (promptText.includes("stream-follow-flow")) {
       // Chunks share a session-scoped message ID; a later prompt starts a new message.
       const messageId = `stream-follow-answer-${requestId}`;
@@ -1532,7 +1594,8 @@ const agent = acp
         sessionId: params.sessionId,
         update: {
           sessionUpdate: "tool_call",
-          toolCallId: "review-workspace-files",
+          // ACP tool call ids are unique within a session: a second turn is a second call.
+          toolCallId: `review-workspace-files-${requestId}`,
           title: "Edit workspace files",
           kind: "edit",
           status: "completed",
@@ -1704,7 +1767,6 @@ const agent = acp
         await client.request(acp.methods.client.terminal.release, terminal);
         liveTerminals.delete(terminal.terminalId);
       };
-      const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
       try {
         const longTask = await create({
           command: process.execPath,
@@ -1742,10 +1804,25 @@ const agent = acp
 
         // Keep this service in the shell's process group: nohup alone does not
         // detach it. Its independent watchdog also bounds failed-test cleanup.
-        const serviceScript = `const fs = require("node:fs"); const http = require("node:http"); const server = http.createServer((request, response) => response.end("BACKGROUND_SERVICE_READY:" + process.pid)); server.listen(0, "127.0.0.1", () => fs.writeFileSync(${JSON.stringify(readyPath)}, JSON.stringify({ pid: process.pid, port: server.address().port }))); setTimeout(() => process.exit(0), 30000);`;
-        const readyScript = `const fs = require("node:fs"); setInterval(() => { if (fs.existsSync(${JSON.stringify(readyPath)})) process.exit(0); }, 20); setTimeout(() => process.exit(1), 5000);`;
+        const serviceScript = `
+          const fs = require("node:fs");
+          const http = require("node:http");
+          const server = http.createServer((request, response) => response.end("BACKGROUND_SERVICE_READY:" + process.pid));
+          server.listen(0, "127.0.0.1", () => fs.writeFileSync(process.argv[1], JSON.stringify({ pid: process.pid, port: server.address().port })));
+          setTimeout(() => process.exit(0), 30000);
+        `;
+        const readyScript = `
+          const fs = require("node:fs");
+          setInterval(() => { if (fs.existsSync(process.argv[1])) process.exit(0); }, 20);
+          setTimeout(() => process.exit(1), 5000);
+        `;
         const shell = await create({
-          command: `nohup ${shellQuote(process.execPath)} -e ${shellQuote(serviceScript)} </dev/null >/dev/null 2>&1 & child=$!; ${shellQuote(process.execPath)} -e ${shellQuote(readyScript)}; ready=$?; printf '%s\\n' "$child"; exit "$ready"`,
+          command: "/bin/sh",
+          args: [
+            "-c",
+            `nohup "$1" -e "$2" -- "$4" </dev/null >/dev/null 2>&1 & child=$!; "$1" -e "$3" -- "$4"; ready=$?; printf '%s\\n' "$child"; exit "$ready"`,
+            "terminal-lifecycle", process.execPath, serviceScript, readyScript, readyPath,
+          ],
         });
         const shellStatus = await client.request(acp.methods.client.terminal.waitForExit, shell);
         const shellOutput = await client.request(acp.methods.client.terminal.output, shell);
@@ -1944,7 +2021,9 @@ const agent = acp
         command: process.execPath,
         args: [
           "-e",
-          `const fs = require("node:fs"); process.stdout.write("LIVE_START中😀\\n"); const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(gatePath)})) { process.stdout.write("LIVE_END\\n"); clearInterval(timer); } }, 25);`,
+          `const fs = require("node:fs"); process.stdout.write("LIVE_START中😀\\n"); const timer = setInterval(() => { if (fs.existsSync(process.argv[1])) { process.stdout.write("LIVE_END\\n"); clearInterval(timer); } }, 25);`,
+          "--",
+          gatePath,
         ],
       });
       await client.notify(acp.methods.client.session.update, {
@@ -2012,6 +2091,7 @@ const agent = acp
           rawOutput: { ...output, exitStatus },
         },
       });
+      await holdPoint(params, "hold-release");
       await client.request(acp.methods.client.terminal.release, {
         sessionId: params.sessionId,
         terminalId: terminal.terminalId,
@@ -2417,7 +2497,7 @@ const agent = acp
       },
     });
     return { stopReason: "end_turn" };
-  })
+  })(context)))
   .onNotification(acp.methods.agent.session.cancel, () => {
     if (disconnectCancelFile) writeFileSync(disconnectCancelFile, "cancel\n");
     finishDisconnectPrompt?.();
@@ -2430,6 +2510,28 @@ const stream = acp.ndJsonStream(
 );
 const connection = agent.connect(stream);
 await connection.closed;
+
+// A prompt whose text contains `[<tag>:<name>]` stops at that point until the
+// test writes `<ATTYD_FAKE_TURN_END_GATE>/<name>`; the Agent writes
+// `<name>.reached` when it arrives. `hold` is the end of the turn;
+// `hold-release` is right before a flow releases its terminal.
+async function holdPoint(params: acp.PromptRequest, tag: "hold" | "hold-release"): Promise<void> {
+  const text = params.prompt.filter((block) => block.type === "text").map((block) => block.text).join("\n");
+  const name = new RegExp(`\\[${tag}:([\\w-]+)\\]`, "u").exec(text)?.[1];
+  if (name == null) return;
+  if (turnEndGate == null) throw new Error(`[${tag}:…] prompts require ATTYD_FAKE_TURN_END_GATE`);
+  writeFileSync(join(turnEndGate, `${name}.reached`), "");
+  const deadline = Date.now() + 30_000;
+  while (!existsSync(join(turnEndGate, name))) {
+    if (Date.now() >= deadline) throw new Error(`Timed out holding ${tag} ${name}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+async function holdTurnEnd<T>(params: acp.PromptRequest, result: T): Promise<T> {
+  await holdPoint(params, "hold");
+  return result;
+}
 
 function requireAuthentication(): void {
   if (!authenticated) {

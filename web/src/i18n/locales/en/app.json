@@ -32,9 +32,9 @@
   "mcpServers_other": "{{count}} MCP servers",
   "signOutConfirm": "Sign out of this ACP Agent? Active sessions may behave differently afterward.",
   "capabilities": "Capabilities",
+  "diagnostics": "Diagnostics ({{count}})",
+  "diagnosticTruncated": "Truncated",
   "initializeResponse": "initialize response",
-  "backgroundEvents": "Background events ({{count}})",
-  "otherSessionEvents": "non-current session events",
   "newSession": "New agent session",
   "switchSession": "Switch project session",
   "newThread": "New thread",
@@ -78,14 +78,12 @@
     "repeatedCursor": "Agent session list repeated a cursor",
     "searchNotReady": "Wait for an active ACP session before searching workspace context",
     "contextNotReady": "Wait for an active ACP session before adding workspace context",
-    "promptNotReady": "The ACP session is not ready to accept this prompt"
-  },
-  "historyNotices": {
-    "resumePartial": "Only context received while resuming is available; earlier history may be missing.",
-    "forkSnapshot": "Showing a snapshot of the source session from memory; branch history may differ.",
-    "forkPartial": "Only context received while forking is available; earlier branch history may be missing.",
-    "unavailable": "Earlier messages are unavailable from the Agent and memory cache. You can continue this session.",
-    "loadUnsupported": "History unavailable: this Agent does not support loading saved session history."
+    "promptNotReady": "The ACP session is not ready to accept this prompt",
+    "uncertainWrite": "The {{operation}} request may have taken effect; its response was lost and it is not sent again.",
+    "acceptedResultUnknown": "The {{operation}} request was accepted, but its result is currently unavailable. It is not sent again.",
+    "operationFailed": "The {{operation}} operation failed.",
+    "operationCancelled": "The {{operation}} operation was cancelled.",
+    "refused": "The {{operation}} request was refused: {{message}}"
   },
   "interfaceSettings": {
     "title": "Interface settings",
@@ -94,5 +92,6 @@
     "light": "Light",
     "dark": "Dark",
     "localNotice": "Preferences are saved in this browser."
-  }
+  },
+  "sessionTerminals": "Agent terminals"
 }

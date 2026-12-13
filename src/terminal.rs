@@ -14,14 +14,13 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::event_queue::EventSender;
 use crate::filesystem::WorkspaceFileSystem;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TerminalSnapshot {
-    pub incarnation: u64,
     pub value: serde_json::Value,
 }
 
@@ -31,14 +30,14 @@ const TERMINAL_OUTPUT_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::
 pub struct TerminalManager {
     filesystem: Arc<WorkspaceFileSystem>,
     terminals: Arc<Mutex<HashMap<String, Arc<Terminal>>>>,
-    events: EventSender,
+    /// The generation a lost snapshot delivery cancels.
+    generation: CancellationToken,
     snapshots: Option<mpsc::UnboundedSender<TerminalSnapshot>>,
 }
 
 struct Terminal {
     id: String,
     session_id: String,
-    incarnation: u64,
     output_limit: Option<usize>,
     state: Mutex<TerminalState>,
     changed: Notify,
@@ -100,18 +99,15 @@ struct TerminalState {
 }
 
 impl TerminalManager {
-    pub fn new_with_snapshots<E>(
+    pub fn new_with_snapshots(
         filesystem: Arc<WorkspaceFileSystem>,
-        events: E,
+        generation: CancellationToken,
         snapshots: Option<mpsc::UnboundedSender<TerminalSnapshot>>,
-    ) -> Self
-    where
-        E: Into<EventSender>,
-    {
+    ) -> Self {
         Self {
             filesystem,
             terminals: Arc::new(Mutex::new(HashMap::new())),
-            events: events.into(),
+            generation,
             snapshots,
         }
     }
@@ -123,10 +119,9 @@ impl TerminalManager {
         }
     }
 
-    pub(crate) async fn create_for_incarnation(
+    pub(crate) async fn create(
         &self,
         request: CreateTerminalRequest,
-        incarnation: u64,
     ) -> Result<CreateTerminalResponse, Error> {
         validate_create_request(&request)?;
         let cwd = self
@@ -149,7 +144,6 @@ impl TerminalManager {
         let terminal = Arc::new(Terminal {
             id: id.clone(),
             session_id: request.session_id.0.to_string(),
-            incarnation,
             output_limit,
             state: Mutex::new(TerminalState::default()),
             changed: Notify::new(),
@@ -238,7 +232,6 @@ impl TerminalManager {
             let state = terminal.state.lock().await;
             let (output, truncated) = output_text(&state, terminal.output_limit);
             TerminalSnapshot {
-                incarnation: terminal.incarnation,
                 value: json!({
                     "sessionId": terminal.session_id,
                     "terminalId": terminal.id,
@@ -453,13 +446,10 @@ impl TerminalManager {
         };
         if let Some(snapshots) = &self.snapshots
             && snapshots
-                .send(TerminalSnapshot {
-                    incarnation: terminal.incarnation,
-                    value: snapshot,
-                })
+                .send(TerminalSnapshot { value: snapshot })
                 .is_err()
         {
-            self.events.cancel_generation();
+            self.generation.cancel();
         }
     }
 }
@@ -582,10 +572,10 @@ mod tests {
 
     fn manager(root: &Path) -> (TerminalManager, mpsc::UnboundedReceiver<TerminalSnapshot>) {
         let filesystem = Arc::new(WorkspaceFileSystem::new(root, false, &[]).unwrap());
-        let (events, _) = mpsc::unbounded_channel::<String>();
+        let generation = CancellationToken::new();
         let (snapshots, receiver) = mpsc::unbounded_channel();
         (
-            TerminalManager::new_with_snapshots(filesystem, events, Some(snapshots)),
+            TerminalManager::new_with_snapshots(filesystem, generation, Some(snapshots)),
             receiver,
         )
     }
@@ -594,7 +584,7 @@ mod tests {
         terminals: &TerminalManager,
         request: CreateTerminalRequest,
     ) -> Result<CreateTerminalResponse, Error> {
-        terminals.create_for_incarnation(request, 0).await
+        terminals.create(request).await
     }
 
     fn output_request(session_id: &str, terminal_id: &TerminalId) -> TerminalOutputRequest {
@@ -629,7 +619,6 @@ mod tests {
         let terminal = Arc::new(Terminal {
             id: "partial".to_string(),
             session_id: "session".to_string(),
-            incarnation: 1,
             output_limit: Some(1),
             state: Mutex::new(TerminalState {
                 output: vec![0xe4],
@@ -674,19 +663,16 @@ mod tests {
     async fn snapshot_backlog_does_not_consume_or_reorder_output() {
         let root = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(WorkspaceFileSystem::new(root.path(), false, &[]).unwrap());
-        let (events, _) = mpsc::unbounded_channel::<String>();
+        let generation = CancellationToken::new();
         let (snapshots, mut snapshot_rx) = mpsc::unbounded_channel();
         snapshots
-            .send(TerminalSnapshot {
-                incarnation: 1,
-                value: json!({}),
-            })
+            .send(TerminalSnapshot { value: json!({}) })
             .unwrap();
-        let terminals = TerminalManager::new_with_snapshots(filesystem, events, Some(snapshots));
+        let terminals =
+            TerminalManager::new_with_snapshots(filesystem, generation, Some(snapshots));
         let terminal = Terminal {
             id: "ordered-terminal".to_string(),
             session_id: "session".to_string(),
-            incarnation: 1,
             output_limit: Some(1024),
             state: Mutex::new(TerminalState {
                 output: b"first".to_vec(),
@@ -721,19 +707,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lost_snapshot_delivery_cancels_the_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let filesystem = Arc::new(WorkspaceFileSystem::new(root.path(), false, &[]).unwrap());
+        let generation = CancellationToken::new();
+        let (snapshots, snapshot_rx) = mpsc::unbounded_channel();
+        drop(snapshot_rx);
+        let terminals =
+            TerminalManager::new_with_snapshots(filesystem, generation.clone(), Some(snapshots));
+        let terminal = Terminal {
+            id: "lost-terminal".to_string(),
+            session_id: "session".to_string(),
+            output_limit: Some(1024),
+            state: Mutex::new(TerminalState {
+                output: b"output".to_vec(),
+                pending_output: b"output".to_vec(),
+                ..Default::default()
+            }),
+            changed: Notify::new(),
+            kill: Mutex::new(None),
+            readers_remaining: AtomicUsize::new(0),
+            reader_tasks: Mutex::new(Vec::new()),
+        };
+        assert!(!generation.is_cancelled());
+        terminals.emit_snapshot(&terminal).await;
+        assert!(generation.is_cancelled());
+    }
+
+    #[tokio::test]
     async fn terminal_n_bytes_produce_linear_snapshot_bytes() {
         const CHUNK_COUNT: usize = 8;
         const CHUNK_BYTES: usize = 1_024;
 
         let root = tempfile::tempdir().unwrap();
         let filesystem = Arc::new(WorkspaceFileSystem::new(root.path(), false, &[]).unwrap());
-        let (events, _) = mpsc::unbounded_channel::<String>();
+        let generation = CancellationToken::new();
         let (snapshots, mut snapshot_rx) = mpsc::unbounded_channel();
-        let terminals = TerminalManager::new_with_snapshots(filesystem, events, Some(snapshots));
+        let terminals =
+            TerminalManager::new_with_snapshots(filesystem, generation, Some(snapshots));
         let terminal = Arc::new(Terminal {
             id: "linear-terminal".to_string(),
             session_id: "session".to_string(),
-            incarnation: 1,
             output_limit: Some(CHUNK_COUNT * CHUNK_BYTES),
             state: Mutex::new(TerminalState::default()),
             changed: Notify::new(),

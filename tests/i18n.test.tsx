@@ -11,7 +11,6 @@ import i18n, {
   setLanguagePreference,
 } from "../web/src/i18n";
 import { LanguageSelector } from "../web/src/components/language-selector";
-import { translateHistoryNotice } from "../web/src/i18n/history-notice";
 import { PromptComposer } from "../web/src/components/acp/prompt-composer";
 import { PromptAttachmentError, promptAttachmentErrorMessage } from "../web/src/lib/prompt-attachments";
 import { contentBlocksToMarkdown } from "../web/src/lib/thread-markdown";
@@ -82,8 +81,12 @@ describe("interface languages", () => {
     expect(i18n.t("mcpServers", { count: 2 })).toBe("2 MCP servers");
     await setLanguagePreference("zh-CN");
     expect(i18n.t("mcpServers", { count: 2 })).toBe("2 个 MCP 服务");
-    const original = i18n.getResource("zh-CN", "app", "projects");
-    i18n.addResource("zh-CN", "app", "projects", undefined);
+    const bundle: unknown = i18n.getResourceBundle("zh-CN", "app");
+    if (bundle === null || typeof bundle !== "object") throw new Error("expected the Chinese app bundle");
+    const original: unknown = Reflect.get(bundle, "projects");
+    if (typeof original !== "string") throw new Error("expected the projects translation");
+    // Remove the key from the real resource store to exercise a missing translation.
+    expect(Reflect.deleteProperty(bundle, "projects")).toBe(true);
     try {
       expect(i18n.t("projects")).toBe("Projects");
     } finally {
@@ -130,17 +133,6 @@ describe("interface languages", () => {
     await setLanguagePreference("zh-CN");
     expect(promptAttachmentErrorMessage(error)).not.toBe(english);
     expect(promptAttachmentErrorMessage(new Error("Agent said: denied"))).toBe("Agent said: denied");
-  });
-
-  it("translates known host history notices while leaving unknown diagnostics intact", async () => {
-    await setLanguagePreference("zh-CN");
-    const t = i18n.getFixedT(null, "app");
-    expect(translateHistoryNotice(resources.en.app.historyNotices.unavailable, t))
-      .toBe(resources["zh-CN"].app.historyNotices.unavailable);
-    expect(translateHistoryNotice("An unfamiliar host notice", t)).toBe("An unfamiliar host notice");
-    await setLanguagePreference("en");
-    expect(translateHistoryNotice(resources.en.app.historyNotices.unavailable, t))
-      .toBe(resources.en.app.historyNotices.unavailable);
   });
 });
 

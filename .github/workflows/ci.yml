@@ -1,12 +1,19 @@
 name: ci
 
 on:
-  # Branch work is validated by its pull request; pushes only build main and
-  # release tags, so one commit never runs the same jobs twice.
+  # Branch work is validated by its pull request; pushes build main, an integration
+  # branch (`experiment/**`, whose merged tip no pull request ran as such) and release
+  # tags.
+  #
+  # A draft pull request runs the fast checks only: release metadata, dependency audits,
+  # TypeScript, the frontend tests and the Rust tests. Marking it ready for review (or any
+  # later push to it) runs the whole validation: the smokes, the instrumented coverage, the
+  # browser suite and the binaries of every target. Merge a pull request once that is green.
   push:
-    branches: [main]
+    branches: [main, "experiment/**"]
     tags: ["v*"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
 
 # A newer commit on the same pull request supersedes the running validation.
 concurrency:
@@ -48,7 +55,7 @@ jobs:
         with:
           tool: cargo-audit@0.22.2
       - name: Audit Rust dependencies
-        run: cargo audit --file Cargo.lock
+        run: cargo audit --file Cargo.lock --deny unsound
 
   frontend:
     runs-on: ubuntu-26.04
@@ -107,17 +114,65 @@ jobs:
       - name: Test Rust backend
         run: npm run test:rust
       - name: Test remote ACP transports
+        if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
         run: npm run test:remote
       - name: Test Rust-hosted REST/SSE bridge
+        if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
         run: node --import tsx scripts/ui-smoke.ts
       - name: Test HTTP trust boundaries and process cleanup
+        if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
         run: node --import tsx scripts/server-boundary-smoke.ts
       - name: Test ACP protocol integration
+        if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
         run: node --import tsx scripts/acp-protocol-smoke.ts
+      - name: Test the reference client of the tree protocol
+        if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
+        run: node --import tsx scripts/reference-client-smoke.ts
+      - name: Check out the pinned BranchSync C99 client
+        if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
+        uses: actions/checkout@v6
+        with:
+          repository: tf4fun/branchsync
+          ref: 7a5e8b4bbfb70812ef38ba322ecad5016c651ca1
+          path: target/branchsync
+          persist-credentials: false
+      - name: Verify the bounded device stream and permission flow
+        if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
+        run: BRANCHSYNC_C=target/branchsync/c sh scripts/device-smoke.sh
       - name: Check development build without embedded frontend
+        if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
         run: cargo check --locked --features dev
 
+  protocol-benchmark:
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && contains(github.event.pull_request.labels.*.name, 'protocol-benchmark') }}
+    needs: web-client
+    runs-on: ubuntu-26.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: protocol-benchmark
+      - name: Download frontend bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: web-client
+          path: dist/client
+      - name: Compare complete Feed publication costs before and after R3 removal
+        run: python3 scripts/protocol-benchmark.py
+      - name: Upload protocol benchmark evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: protocol-benchmark
+          path: artifacts/protocol-benchmark/
+          if-no-files-found: warn
+
   coverage:
+    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
     needs: web-client
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -152,6 +207,7 @@ jobs:
           ATTYD_MIN_RUST_COVERAGE: "85"
 
   browser:
+    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
     needs: web-client
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -184,6 +240,7 @@ jobs:
           if-no-files-found: ignore
 
   binaries:
+    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft) }}
     name: binary (${{ matrix.target }})
     needs: [web-client, metadata]
     runs-on: ${{ matrix.runner }}

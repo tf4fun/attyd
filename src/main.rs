@@ -1,5 +1,7 @@
+// Keep this crate warning-free in test, development and release builds.
+#![deny(warnings)]
+
 mod agent_process;
-mod attachments;
 mod auth_terminal;
 mod auto_close;
 mod bridge;
@@ -7,7 +9,6 @@ mod bridge_event;
 mod completion_handoff;
 mod dev_proxy;
 mod elicitation_validation;
-mod event_queue;
 mod filesystem;
 mod history_cache;
 mod history_replay;
@@ -15,14 +16,13 @@ mod mcp;
 mod mcp_config;
 mod options;
 mod ordered_ingress;
+mod protocol;
 mod runtime_state;
 mod semantic;
 mod server;
 mod session_dispatch;
 mod session_mirror;
-mod session_observation;
 mod session_observers;
-mod session_presentation;
 mod session_registry;
 mod session_resources;
 mod session_state;

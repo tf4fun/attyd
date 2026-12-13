@@ -10,17 +10,14 @@
     "build": "npm run build:rust",
     "build:rust": "cargo build --release",
     "start": "./target/release/attyd",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.tools.json --noEmit && tsc -p tsconfig.browser.json --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.tools.json --noEmit && tsc -p tsconfig.browser.json --noEmit && tsc -p tsconfig.tests.json --noEmit",
     "test": "vitest run",
     "test:rust": "ATTYD_SKIP_WEB_BUILD=1 cargo test",
-    "test:idle-retirement": "ATTYD_SKIP_WEB_BUILD=1 cargo test bridge::unobserved_tests",
+    "protocol:types": "ATTYD_SKIP_WEB_BUILD=1 ATTYD_UPDATE_PROTOCOL_TS=1 cargo test protocol::typescript",
     "test:memory:rust": "ATTYD_SKIP_WEB_BUILD=1 cargo test memory_retention",
-    "test:memory:web": "vitest run tests/runtime-memory-retention.test.tsx",
     "test:memory:efficiency:rust": "ATTYD_SKIP_WEB_BUILD=1 cargo test memory_efficiency",
-    "test:memory:efficiency:web": "vitest run tests/runtime-memory-efficiency.test.ts",
     "test:remote": "ATTYD_SKIP_WEB_BUILD=1 cargo build && node --import tsx scripts/rust-remote-smoke.ts",
     "test:browser": "npm run build:client && ATTYD_SKIP_WEB_BUILD=1 cargo build && playwright test",
-    "test:goose": "ATTYD_SKIP_WEB_BUILD=1 cargo build && node --import tsx scripts/goose-smoke.ts",
     "test:binary": "node --import tsx scripts/binary-smoke.ts",
     "test:ui": "npm run build:client && ATTYD_SKIP_WEB_BUILD=1 cargo build && node --import tsx scripts/ui-smoke.ts",
     "test:coverage": "node --import tsx scripts/rust-coverage.ts",
@@ -30,6 +27,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^1.4.0",
+    "@branchsync/client": "github:tf4fun/branchsync#7a5e8b4",
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/xterm": "^6.0.0",
     "i18next": "^26.4.2",
@@ -49,11 +47,11 @@
     "@types/react-dom": "^19.1.7",
     "@types/ws": "^8.18.1",
     "@vitejs/plugin-react": "^5.0.2",
-    "happy-dom": "^20.12.0",
+    "happy-dom": "^21.0.4",
     "tsx": "^4.20.5",
     "typescript": "^5.9.2",
     "vite": "^7.1.3",
-    "vitest": "4.1.11"
+    "vitest": "4.1.12"
   },
   "engines": {
     "node": "^20.19.0 || ^22.12.0 || >=24.0.0"

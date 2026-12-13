@@ -26,6 +26,8 @@ use crate::completion_handoff::{
 use crate::ordered_ingress::{
     OrderedCompletion, OrderedIngress, RequestClass, RequestOwner, RequestReservation,
 };
+use crate::protocol::documents::Scope as OpScope;
+use crate::protocol::registry::request_scope;
 use crate::session_dispatch::{
     Delivery, DeliveryGuard, EventOrigin, SessionDispatch, SessionHandle, TrafficClass,
 };
@@ -46,7 +48,7 @@ pub(super) enum BridgeIngress {
     CreationFinished {
         owner: RequestOwner,
         target_id: String,
-        incarnation: Option<u64>,
+        committed: bool,
     },
     InboundRequestCancelled(CapturedInboundRequest),
     InboundRequestFinished {
@@ -56,12 +58,15 @@ pub(super) enum BridgeIngress {
 }
 
 /// Captured by the coordinator at the original ingress boundary. Handlers must
-/// use this route instead of resolving an interaction against a later incarnation.
+/// use this route instead of resolving an interaction against later state.
 #[derive(Clone)]
 pub(super) struct CapturedRoute {
     pub owner: Option<SessionResourceOwner>,
     pub dispatch_owner: RequestOwner,
     pub url_registration: Option<UrlRegistration>,
+    /// A request-scoped elicitation's scope: that of the bridge request it
+    /// names, resolved when it was received (protocol §6.2).
+    pub request_scope: Option<OpScope>,
 }
 
 /// One accepted event retains its wire order until its local transition finishes.
@@ -69,6 +74,8 @@ pub(super) struct IngressItem {
     pub request_lease: Option<InboundRequestLease>,
     pub event: BridgeIngress,
     pub route: Option<CapturedRoute>,
+    /// See `CapturedRoute::request_scope`.
+    pub request_scope: Option<OpScope>,
     bytes: usize,
     class: TrafficClass,
     origin: EventOrigin,
@@ -80,6 +87,7 @@ impl IngressItem {
             bytes: completion.response_bytes.max(1),
             event: BridgeIngress::RpcCompleted(completion),
             route: None,
+            request_scope: None,
             request_lease: None,
             class: TrafficClass::Reserved,
             origin: EventOrigin::RequiredInbound,
@@ -97,8 +105,7 @@ struct FaultReporter {
 impl FaultReporter {
     fn fail(&self, error: &Error) {
         if !self.reported.swap(true, Ordering::AcqRel) {
-            // This error stops the entire connection. Publish it in global
-            // scope so runtime recovery and business SSE retain the cause.
+            // This error stops the entire connection: record its cause once.
             self.sink.acp_error(error.clone(), None, None);
         }
         self.cancellation.cancel();
@@ -159,11 +166,8 @@ impl ExecutionScope {
             Self::Session(handle) => {
                 owner.epoch == handle.epoch()
                     && owner.session_id.as_deref() == Some(handle.session_id())
-                    && owner.incarnation == Some(handle.incarnation())
             }
-            Self::Global(epoch) => {
-                owner.epoch == *epoch && owner.session_id.is_none() && owner.incarnation.is_none()
-            }
+            Self::Global(epoch) => owner.epoch == *epoch && owner.session_id.is_none(),
         }
     }
 }
@@ -229,9 +233,7 @@ impl Scheduling {
             .map_err(scheduling_error)?;
         let sessions = SessionDispatch::new(epoch.clone()).map_err(scheduling_error)?;
         let global = SessionDispatch::new(epoch.clone()).map_err(scheduling_error)?;
-        let global_handle = global
-            .register(COORDINATOR_ID, 1)
-            .map_err(scheduling_error)?;
+        let global_handle = global.register(COORDINATOR_ID).map_err(scheduling_error)?;
         let sender = IngressSender {
             inner: Arc::new(SenderInner {
                 epoch,
@@ -262,20 +264,9 @@ impl Scheduling {
         ))
     }
 
-    /// Call only after the coordinator has verified this canonical incarnation.
-    pub(super) fn register_session(
-        &self,
-        id: &str,
-        incarnation: u64,
-    ) -> Result<SessionHandle, Error> {
-        if incarnation == 0 {
-            return Err(ownership_error(
-                "a cold placeholder cannot own an execution queue",
-            ));
-        }
-        self.sessions
-            .register(id, incarnation)
-            .map_err(scheduling_error)
+    /// Call only after the coordinator has found this session in canonical state.
+    pub(super) fn register_session(&self, id: &str) -> Result<SessionHandle, Error> {
+        self.sessions.register(id).map_err(scheduling_error)
     }
 
     pub(super) fn remove_session(&self, handle: &SessionHandle) -> Result<(), Error> {
@@ -284,7 +275,7 @@ impl Scheduling {
         self.sender
             .inner
             .handoff
-            .discard_session(handle.epoch(), handle.session_id(), handle.incarnation())
+            .discard_session(handle.epoch(), handle.session_id())
             .map_err(scheduling_error)?;
         Ok(())
     }
@@ -461,9 +452,9 @@ impl Drop for Scheduling {
 impl IngressSender {
     pub(super) fn try_browser(&self, input: BridgeInput, class: TrafficClass) -> Result<(), Error> {
         let origin = match &input {
-            BridgeInput::RuntimeSnapshotRequest
-            | BridgeInput::UnobserveSession { .. }
-            | BridgeInput::RetireUnobservedSession { .. } => EventOrigin::RequiredInbound,
+            BridgeInput::RetireUnobservedSession { .. } | BridgeInput::ServeStreams => {
+                EventOrigin::RequiredInbound
+            }
             _ => EventOrigin::Command,
         };
         self.submit(BridgeIngress::Browser(input), class, origin)
@@ -484,13 +475,13 @@ impl IngressSender {
         &self,
         owner: RequestOwner,
         target_id: String,
-        incarnation: Option<u64>,
+        committed: bool,
     ) -> Result<(), Error> {
         self.submit(
             BridgeIngress::CreationFinished {
                 owner,
                 target_id,
-                incarnation,
+                committed,
             },
             TrafficClass::Reserved,
             EventOrigin::RequiredInbound,
@@ -574,10 +565,11 @@ impl IngressSender {
                     SessionNotification::parse_message(message.method(), message.params())
                         .map_err(super::error_message)?;
                 super::relay_bytes(&notification).map_err(super::error_message)?;
+                let envelope = notification.meta.map(serde_json::Value::Object);
                 let update =
                     serde_json::to_value(notification.update).map_err(|error| error.to_string())?;
                 let conversation = super::is_conversation_update(&update);
-                replay.ingest(update, conversation)
+                replay.ingest_with_meta(update, conversation, envelope.as_ref())
             })();
             if let Err(message) = result {
                 replay.reject(message.clone());
@@ -607,14 +599,39 @@ impl IngressSender {
                     }
                     _ => TrafficClass::Reserved,
                 };
-                self.submit(
+                let scope = self.named_request_scope(&message);
+                self.submit_scoped(
                     BridgeIngress::Acp(message),
                     class,
                     EventOrigin::RequiredInbound,
+                    scope,
                 )?;
                 Ok(Handled::Yes)
             }
         }
+    }
+
+    /// The scope of the bridge request a request-scoped elicitation names,
+    /// while that request is pending (protocol §6.2). Read at receipt: the
+    /// request's response may follow at once and remove it.
+    fn named_request_scope(&self, message: &Dispatch) -> Option<OpScope> {
+        let Dispatch::Request(message, _) = message else {
+            return None;
+        };
+        if message.method != "elicitation/create" {
+            return None;
+        }
+        let named = message.params.get("requestId").filter(|id| !id.is_null())?;
+        let named: RequestId = serde_json::from_value(named.clone()).ok()?;
+        let (owner, method) = self.inner.ordered.pending_request(&named)?;
+        Some(request_scope(owner.session_id.as_deref(), &method))
+    }
+
+    /// Whether a bridge request still awaits its response; tests use it as a
+    /// receipt barrier.
+    #[cfg(test)]
+    pub(super) fn is_pending(&self, request_id: &RequestId) -> bool {
+        self.inner.ordered.pending_request(request_id).is_some()
     }
 
     fn submit(
@@ -622,6 +639,16 @@ impl IngressSender {
         event: BridgeIngress,
         class: TrafficClass,
         origin: EventOrigin,
+    ) -> Result<(), Error> {
+        self.submit_scoped(event, class, origin, None)
+    }
+
+    fn submit_scoped(
+        &self,
+        event: BridgeIngress,
+        class: TrafficClass,
+        origin: EventOrigin,
+        request_scope: Option<OpScope>,
     ) -> Result<(), Error> {
         let admitted = (|| {
             if self.inner.closed.is_cancelled()
@@ -637,6 +664,7 @@ impl IngressSender {
                 match self.inner.events.send(IngressItem {
                     event,
                     route: None,
+                    request_scope,
                     request_lease: None,
                     bytes,
                     class,
@@ -921,7 +949,7 @@ fn measure_event(event: &BridgeIngress) -> Result<usize, Error> {
             Err(error) => bytes(error),
         },
         BridgeIngress::RpcCompleted(completion) => Ok(completion.response_bytes.max(1)),
-        BridgeIngress::Terminal(snapshot) => bytes(&(snapshot.incarnation, &snapshot.value)),
+        BridgeIngress::Terminal(snapshot) => bytes(&snapshot.value),
         BridgeIngress::InboundRequestCancelled(capture) => bytes(&(
             &capture.request_id,
             &capture.allocation,
@@ -935,22 +963,20 @@ fn measure_event(event: &BridgeIngress) -> Result<usize, Error> {
         BridgeIngress::Continuation { owner, .. } => bytes(&(
             &owner.epoch,
             &owner.session_id,
-            owner.incarnation,
             &owner.operation_id,
             &owner.attempt_id,
         )),
         BridgeIngress::CreationFinished {
             owner,
             target_id,
-            incarnation,
+            committed,
         } => bytes(&(
             &owner.epoch,
             &owner.session_id,
-            owner.incarnation,
             &owner.operation_id,
             &owner.attempt_id,
             target_id,
-            incarnation,
+            committed,
         )),
     }
 }
@@ -958,6 +984,7 @@ fn measure_event(event: &BridgeIngress) -> Result<usize, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridge_event::BridgeEvent;
     use agent_client_protocol::{Client, Lines, UntypedMessage};
     use futures::{SinkExt, StreamExt};
     use serde_json::{Value, json};
@@ -967,16 +994,12 @@ mod tests {
         Scheduling,
         IngressSender,
         CancellationToken,
-        mpsc::UnboundedReceiver<String>,
+        mpsc::UnboundedReceiver<BridgeEvent>,
     ) {
         let (tx, errors) = mpsc::unbounded_channel();
         let cancellation = CancellationToken::new();
-        let (scheduling, sender) = Scheduling::new(
-            "epoch".into(),
-            EventSink { tx: tx.into() },
-            cancellation.clone(),
-        )
-        .unwrap();
+        let (scheduling, sender) =
+            Scheduling::new("epoch".into(), EventSink { tx }, cancellation.clone()).unwrap();
         (scheduling, sender, cancellation, errors)
     }
 
@@ -984,20 +1007,16 @@ mod tests {
         RequestOwner {
             epoch: "epoch".into(),
             session_id: id.map(str::to_string),
-            incarnation: id.map(|_| 1),
             operation_id: operation.into(),
             attempt_id: None,
         }
     }
 
     fn browser_input() -> BridgeInput {
-        let (response, _receiver) = oneshot::channel();
-        BridgeInput::TurnRequest {
+        let (reply, _receiver) = oneshot::channel();
+        BridgeInput::Workspace {
             session_id: "a".into(),
-            history_revision: "base".into(),
-            client_intent_id: "intent".into(),
-            prompt: Vec::new(),
-            response,
+            reply,
         }
     }
 
@@ -1010,7 +1029,7 @@ mod tests {
     #[test]
     fn local_drain_counts_delivery_guards_but_not_remote_response_reservations() {
         let (mut scheduling, sender, _cancellation, _errors) = setup();
-        let handle = scheduling.register_session("a", 1).unwrap();
+        let handle = scheduling.register_session("a").unwrap();
         let _waiting = sender
             .prepare_rpc(
                 RequestClass::LongRunning,
@@ -1028,7 +1047,7 @@ mod tests {
         let session_turn = scheduling.pump().unwrap().unwrap();
         assert!(scheduling.has_local_work());
         sender
-            .try_browser(BridgeInput::RuntimeSnapshotRequest, TrafficClass::Reserved)
+            .try_browser(BridgeInput::ServeStreams, TrafficClass::Reserved)
             .unwrap();
         let item = scheduling.ingress_rx.try_recv().unwrap();
         scheduling
@@ -1057,7 +1076,7 @@ mod tests {
             ));
         }
         sender
-            .try_browser(BridgeInput::RuntimeSnapshotRequest, TrafficClass::Reserved)
+            .try_browser(BridgeInput::ServeStreams, TrafficClass::Reserved)
             .unwrap();
         for index in 0..4_096 {
             let item = scheduling.ingress_rx.try_recv().unwrap();
@@ -1068,7 +1087,7 @@ mod tests {
         }
         assert!(matches!(
             scheduling.ingress_rx.try_recv().unwrap().event,
-            BridgeIngress::Browser(BridgeInput::RuntimeSnapshotRequest)
+            BridgeIngress::Browser(BridgeInput::ServeStreams)
         ));
         assert!(!cancellation.is_cancelled());
         assert!(errors.try_recv().is_err());
@@ -1077,8 +1096,8 @@ mod tests {
     #[tokio::test]
     async fn busy_session_does_not_hide_global_or_other_session_work_and_preserves_fifo() {
         let (mut scheduling, sender, _cancellation, _errors) = setup();
-        let a = scheduling.register_session("a", 1).unwrap();
-        let b = scheduling.register_session("b", 1).unwrap();
+        let a = scheduling.register_session("a").unwrap();
+        let b = scheduling.register_session("b").unwrap();
         for handle in [&a, &a, &b] {
             browser(&sender);
             let item = scheduling.ingress_rx.try_recv().unwrap();
@@ -1113,19 +1132,19 @@ mod tests {
     #[test]
     fn stale_routes_return_the_original_command_for_coordinator_rollback() {
         let (mut scheduling, sender, cancellation, _errors) = setup();
-        let old = scheduling.register_session("a", 1).unwrap();
+        let old = scheduling.register_session("a").unwrap();
         scheduling.remove_session(&old).unwrap();
-        let new = scheduling.register_session("a", 2).unwrap();
         browser(&sender);
         let item = scheduling.ingress_rx.try_recv().unwrap();
         let rejected = match scheduling.route_session(&old, item) {
             Err(rejected) => rejected,
-            Ok(()) => panic!("stale route accepted"),
+            Ok(()) => panic!("removed route accepted"),
         };
         assert!(matches!(rejected.item.event, BridgeIngress::Browser(_)));
         assert!(!cancellation.is_cancelled());
         assert!(scheduling.pump().unwrap().is_none());
         drop(rejected);
+        let new = scheduling.register_session("a").unwrap();
         browser(&sender);
         let item = scheduling.ingress_rx.try_recv().unwrap();
         scheduling
@@ -1140,7 +1159,7 @@ mod tests {
     #[tokio::test]
     async fn continuation_rejoins_the_fifo_and_waits_without_an_execution_ticket() {
         let (mut scheduling, sender, _cancellation, _errors) = setup();
-        let handle = scheduling.register_session("a", 1).unwrap();
+        let handle = scheduling.register_session("a").unwrap();
         browser(&sender);
         let item = scheduling.ingress_rx.try_recv().unwrap();
         scheduling
@@ -1194,7 +1213,7 @@ mod tests {
         assert!(reply.send(Ok(turn)).is_ok());
         drop(cleanup.await.unwrap());
         sender
-            .finish_creation(owner(None, "new"), "created".into(), None)
+            .finish_creation(owner(None, "new"), "created".into(), false)
             .unwrap();
         let mut abandoned = Box::pin(sender.continue_owner(owner(None, "last-cleanup")));
         assert!(futures::poll!(&mut abandoned).is_pending());
@@ -1202,7 +1221,7 @@ mod tests {
         assert!(abandoned.await.is_err());
         assert!(
             sender
-                .finish_creation(owner(None, "new"), "created".into(), None)
+                .finish_creation(owner(None, "new"), "created".into(), false)
                 .is_err()
         );
     }
@@ -1242,11 +1261,11 @@ mod tests {
         assert!(!cancellation.is_cancelled());
         assert!(errors.try_recv().is_err());
         sender
-            .try_browser(BridgeInput::RuntimeSnapshotRequest, TrafficClass::Reserved)
+            .try_browser(BridgeInput::ServeStreams, TrafficClass::Reserved)
             .unwrap();
         scheduling.close();
         assert_eq!(
-            replay.bytes(),
+            replay.retained(),
             0,
             "shutdown must release even a retained replay writer"
         );
@@ -1256,8 +1275,8 @@ mod tests {
     #[tokio::test]
     async fn replay_response_seals_history_before_following_live_data() {
         let (mut scheduling, sender, _cancellation, mut errors) = setup();
-        let a = scheduling.register_session("a", 1).unwrap();
-        let b = scheduling.register_session("b", 1).unwrap();
+        let a = scheduling.register_session("a").unwrap();
+        let b = scheduling.register_session("b").unwrap();
         let (outgoing, mut requests) = futures::channel::mpsc::channel::<String>(4);
         let (mut responses, incoming) = futures::channel::mpsc::channel::<io::Result<String>>(4);
         let transport = Lines::new(outgoing.sink_map_err(io::Error::other), incoming);
@@ -1358,8 +1377,8 @@ mod tests {
     #[tokio::test]
     async fn real_sdk_updates_and_response_share_fifo_and_result_ticket_blocks_only_its_session() {
         let (mut scheduling, sender, _cancellation, _errors) = setup();
-        let a = scheduling.register_session("a", 1).unwrap();
-        let b = scheduling.register_session("b", 1).unwrap();
+        let a = scheduling.register_session("a").unwrap();
+        let b = scheduling.register_session("b").unwrap();
         let (outgoing, mut peer_requests) = futures::channel::mpsc::channel::<String>(4);
         let (mut peer_responses, incoming) =
             futures::channel::mpsc::channel::<io::Result<String>>(4);
@@ -1466,7 +1485,7 @@ mod tests {
     #[tokio::test]
     async fn rpc_eof_enters_the_shared_queue_and_reacquires_its_local_result_ticket() {
         let (mut scheduling, sender, cancellation, _errors) = setup();
-        let handle = scheduling.register_session("a", 1).unwrap();
+        let handle = scheduling.register_session("a").unwrap();
         let (outgoing, mut peer_requests) = futures::channel::mpsc::channel::<String>(4);
         let (peer_responses, incoming) = futures::channel::mpsc::channel::<io::Result<String>>(4);
         let transport = Lines::new(outgoing.sink_map_err(io::Error::other), incoming);
@@ -1592,7 +1611,7 @@ mod tests {
     async fn coordinator_rejection_or_retirement_overrides_an_already_routed_sdk_success() {
         for mode in 0..3 {
             let (mut scheduling, sender, cancellation, _errors) = setup();
-            let handle = scheduling.register_session("a", 1).unwrap();
+            let handle = scheduling.register_session("a").unwrap();
             let (outgoing, mut peer_requests) = futures::channel::mpsc::channel::<String>(4);
             let (mut peer_responses, incoming) =
                 futures::channel::mpsc::channel::<io::Result<String>>(4);
@@ -1707,14 +1726,13 @@ mod tests {
     fn creation_marker_and_captured_route_survive_the_shared_global_fifo() {
         let (mut scheduling, sender, _cancellation, _errors) = setup();
         sender
-            .finish_creation(owner(None, "new"), "created".into(), Some(7))
+            .finish_creation(owner(None, "new"), "created".into(), true)
             .unwrap();
         let mut item = scheduling.ingress_rx.try_recv().unwrap();
         assert!(item.route.is_none());
         let captured = SessionResourceOwner {
             epoch: "epoch".into(),
             session_id: "created".into(),
-            incarnation: 7,
         };
         item.route = Some(CapturedRoute {
             owner: Some(captured.clone()),
@@ -1723,6 +1741,7 @@ mod tests {
                 owner: Some(captured),
                 registration_id: "registration-1".into(),
             }),
+            request_scope: None,
         });
         scheduling
             .route_global(item)
@@ -1732,16 +1751,16 @@ mod tests {
         } = scheduling.pump().unwrap().unwrap();
         let BridgeIngress::CreationFinished {
             target_id,
-            incarnation,
+            committed,
             ..
         } = event
         else {
             panic!("marker changed")
         };
         assert_eq!(target_id, "created");
-        assert_eq!(incarnation, Some(7));
+        assert!(committed);
         let route = route.unwrap();
-        assert_eq!(route.owner.unwrap().incarnation, 7);
+        assert_eq!(route.owner.unwrap().session_id, "created");
         assert_eq!(route.dispatch_owner.operation_id, "new");
         assert_eq!(
             route.url_registration.unwrap().registration_id,
