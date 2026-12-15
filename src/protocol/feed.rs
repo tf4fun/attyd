@@ -216,13 +216,23 @@ impl Feed {
             .tree
             .get(&format!("/sessions/{}", super::tree::escape(session_id)))
             .is_some();
-        if !published
-            && let (EndReason::LoadFailed, Some(error)) = (end.reason, &end.error)
-        {
-            self.projector.record_failure(session_id, error.clone());
-            let failures = self.projector.load_failures();
-            if let Some(committed) = self.tree.commit_at("/global/loadFailures", failures) {
-                self.publish_tree(&committed, Instant::now(), &BTreeMap::new());
+        if !published {
+            match (end.reason, &end.error) {
+                (EndReason::LoadFailed, Some(error)) => {
+                    self.projector.record_failure(session_id, error.clone());
+                    let failures = self.projector.load_failures();
+                    if let Some(committed) = self.tree.commit_at("/global/loadFailures", failures) {
+                        self.publish_tree(&committed, Instant::now(), &BTreeMap::new());
+                    }
+                }
+                (EndReason::Deleted, _) => {
+                    self.projector.forget_failure(session_id);
+                    let failures = self.projector.load_failures();
+                    if let Some(committed) = self.tree.commit_at("/global/loadFailures", failures) {
+                        self.publish_tree(&committed, Instant::now(), &BTreeMap::new());
+                    }
+                }
+                _ => {}
             }
         }
         for subscriber in self.tree_subscribers.values_mut() {

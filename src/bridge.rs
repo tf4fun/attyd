@@ -2028,7 +2028,6 @@ where
                     }
                     let result = if bridge_managed_materialization {
                         let mut command = command;
-                        let mut backoff = RECONCILE_INITIAL_BACKOFF;
                         let materialization_cancel = {
                             let state = context.state.lock().await;
                             intent_session_id.as_deref()
@@ -2037,48 +2036,18 @@ where
                                 .map(|owner| owner.cancellation.clone())
                                 .unwrap_or_else(|| { let token = CancellationToken::new(); token.cancel(); token })
                         };
-                        loop {
-                            if materialization_cancel.is_cancelled() { break Err(Error::request_cancelled()); }
-                            command["bridgeMaterializationFinalAttempt"] =
-                                json!(false);
-                            let result = tokio::select! {
-                                _ = materialization_cancel.cancelled() => break Err(Error::request_cancelled()),
+                        if materialization_cancel.is_cancelled() {
+                            Err(Error::request_cancelled())
+                        } else {
+                            // Cold materialization fails the waiting subscriptions on its first
+                            // Agent error; finish cleanly instead of retrying forever and leaving
+                            // the unheld session stuck in Loading.
+                            command["bridgeMaterializationFinalAttempt"] = json!(true);
+                            tokio::select! {
+                                _ = materialization_cancel.cancelled() => Err(Error::request_cancelled()),
                                 result = handle_command(
-                                    command.clone(), task_connection.clone(), context.clone(), None, execution.take(),
+                                    command, task_connection.clone(), context.clone(), None, execution.take(),
                                 ) => result,
-                            };
-                            match result {
-                                Err(error)
-                                    if retryable_reconcile_error(&error)
-                                        && !context.cancellation.is_cancelled() =>
-                                {
-                                    tokio::select! {
-                                        _ = tokio::time::sleep(backoff) => {}
-                                        _ = materialization_cancel.cancelled() => break Err(Error::request_cancelled()),
-                                        _ = context.cancellation.cancelled() => {
-                                            break Err(Error::request_cancelled());
-                                        }
-                                    }
-                                    backoff = backoff.saturating_mul(2).min(RECONCILE_MAX_BACKOFF);
-                                    command["requestId"] =
-                                        json!(format!("bridge-materialize-{}", Uuid::new_v4()));
-                                    let owner = {
-                                        let locked = context.state.lock().await;
-                                        let session_id = intent_session_id.as_deref().expect("materialization session");
-                                        if locked.sessions.state(session_id).is_none() {
-                                            break Err(Error::request_cancelled().data("materialization owner retired"));
-                                        }
-                                        RequestOwner {
-                                            epoch: locked.sessions.epoch().to_string(), session_id: Some(session_id.to_string()),
-                                            operation_id: command["requestId"].as_str().unwrap().to_string(),
-                                            attempt_id: bridge_materialization_id.clone(),
-                                        }
-                                    };
-                                    execution = match context.ingress.as_ref().expect("production ingress").continue_owner(owner).await {
-                                        Ok(turn) => Some(turn), Err(error) => break Err(error),
-                                    };
-                                }
-                                result => break result,
                             }
                         }
                     } else {
@@ -2245,9 +2214,12 @@ fn finish_materialization(
         streams::finish_load(state, session_id, result);
     }
     if state.sessions.state(session_id).is_some_and(|session| {
-        session.phase == MirrorPhase::Cold
-            && session.live.is_none()
+        matches!(
+            session.phase,
+            MirrorPhase::Cold | MirrorPhase::Blocked | MirrorPhase::Loading
+        ) && session.live.is_none()
             && session.operation.is_none()
+            && session.load_attempt.is_none()
             && session.history.is_none()
     }) {
         state.sessions.remove(session_id);
@@ -3981,6 +3953,13 @@ async fn handle_command_inner(
                 release_deletion(&mut locked, &session_id, deletion, &request_id);
                 result?;
                 locked.listed_sessions.remove(&session_id);
+                if locked
+                    .sessions
+                    .state(&session_id)
+                    .is_some_and(|session| session.live.is_none())
+                {
+                    locked.sessions.remove(&session_id);
+                }
                 locked.sessions.complete_catalog_delete(&session_id);
                 streams::end_waiting(
                     &locked,
