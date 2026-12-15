@@ -273,3 +273,58 @@ async fn a_subscription_waiting_for_a_failed_cold_delete_loads_the_session() {
     peer.settled().await;
     stream.converged(&peer);
 }
+
+#[tokio::test]
+async fn a_cold_session_whose_load_returns_internal_error_can_be_deleted_without_retrying() {
+    let mut peer = Peer::start(deletable()).await;
+    let scope = session(SAVED);
+    let mut stream = Stream::open(&peer, &["global", scope.as_str()], Some(CWD));
+    let load = peer.request("session/load").await;
+    peer.send(json!({
+        "jsonrpc": "2.0",
+        "id": load["id"],
+        "error": {
+            "code": -32603,
+            "message": "Internal error: Internal service failure",
+            "data": {"errorName": "LocationNotFoundError"},
+        },
+    }))
+    .await;
+    stream
+        .until(&mut peer, "the failed load ends", |stream| {
+            stream.ended.contains_key(&scope)
+        })
+        .await;
+    assert_eq!(stream.ended[&scope]["reason"], "load_failed");
+    assert_eq!(stream.ended[&scope]["error"]["code"], "agent_error");
+    peer.settled().await;
+    assert!(
+        peer.publication.lock().feed.with_tree(|tree| {
+            tree.get("/global/loadFailures/saved").is_some()
+        }),
+        "the internal load failure is recorded"
+    );
+
+    // Cold materialization must not keep retrying in the background.
+    peer.quiet(Duration::from_millis(500)).await;
+
+    // Deleting the failed cold session must reach the Agent and clear loadFailures.
+    peer.start_op("global", "delete", json!({"sessionId": SAVED}))
+        .await;
+    let delete = peer.request("session/delete").await;
+    assert_eq!(delete["params"]["sessionId"], SAVED);
+    peer.reply(&delete, json!({})).await;
+    stream
+        .until(&mut peer, "the delete completes", |stream| {
+            stream.live("global")["op"]["kind"] == "delete"
+                && stream.live("global")["op"]["status"] == "completed"
+        })
+        .await;
+    peer.settled().await;
+    assert!(
+        peer.publication.lock().feed.with_tree(|tree| {
+            tree.get("/global/loadFailures/saved").is_none()
+        }),
+        "deleting the failed session clears its loadFailures entry"
+    );
+}
